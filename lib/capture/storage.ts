@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-const root = path.join(process.cwd(), ".fullsnap");
+
+// Temporary output is portable locally and uses Vercel's only writable directory in production.
+const root = path.join(os.tmpdir(), "fullsnap");
 
 export async function saveCapture(buffer: Buffer, extension: "png" | "pdf") {
   await fs.mkdir(root, { recursive: true });

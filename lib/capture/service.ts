@@ -1,4 +1,5 @@
-import { chromium, type BrowserContext } from "@playwright/test";
+import serverlessChromium from "@sparticuz/chromium";
+import { chromium, type BrowserContext, type LaunchOptions } from "playwright-core";
 import { VIEWPORTS } from "./constants";
 import type { CaptureRequest, CaptureResult } from "./types";
 import { assertPublicUrl, normalizeUrl } from "./url-security";
@@ -21,7 +22,14 @@ export async function capturePage(input: CaptureRequest): Promise<CaptureResult>
   const target = normalizeUrl(input.url);
   await assertPublicUrl(target);
   const viewport = VIEWPORTS[input.viewport];
-  const browser = await chromium.launch({ headless: true });
+  const launchOptions: LaunchOptions = process.env.VERCEL
+    ? {
+        args: serverlessChromium.args,
+        executablePath: await serverlessChromium.executablePath(),
+        headless: true,
+      }
+    : { headless: true };
+  const browser = await chromium.launch(launchOptions);
   try {
     const context = await browser.newContext({ viewport, deviceScaleFactor: input.quality, colorScheme: "light", acceptDownloads: false });
     await secureContext(context);

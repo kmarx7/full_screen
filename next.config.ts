@@ -1,7 +1,13 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["@playwright/test", "playwright-core", "sharp"],
+  serverExternalPackages: ["@sparticuz/chromium", "playwright-core", "sharp"],
+  outputFileTracingIncludes: {
+    "/api/capture": [
+      "./node_modules/@sparticuz/chromium/bin/**",
+      "./node_modules/playwright-core/**",
+    ],
+  },
 };
 
 export default nextConfig;
