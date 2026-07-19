@@ -13,6 +13,10 @@ npm run dev
 
 브라우저에서 `http://localhost:3000`을 엽니다.
 
+## 로그인 페이지 캡처 확장 프로그램
+
+Meta AI, ChatGPT, Notion처럼 로그인이 필요한 페이지는 [`extension`](./extension) 폴더의 Chrome 확장 프로그램으로 캡처할 수 있습니다. 설치 및 사용법은 [`extension/README.md`](./extension/README.md)를 참고하세요.
+
 ## 검증
 
 ```bash
