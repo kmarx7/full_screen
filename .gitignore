@@ -9,3 +9,4 @@ coverage
 .fullsnap
 .vercel
 .env*
+.DS_Store

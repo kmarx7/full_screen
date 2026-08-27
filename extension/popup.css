@@ -1,5 +1,6 @@
 :root { color-scheme:light; --ink:#172019; --muted:#6f7972; --line:#dce3de; --paper:#f6f8f6; --green:#476754; --green-dark:#2f4a39; --soft:#eaf1ec; }
 * { box-sizing:border-box; }
+[hidden] { display:none!important; }
 body { width:380px; min-height:520px; margin:0; background:var(--paper); color:var(--ink); font-family:"Pretendard Variable",Pretendard,"Apple SD Gothic Neo",system-ui,sans-serif; }
 button { font:inherit; }
 .popup { padding:20px; }
@@ -23,12 +24,20 @@ header span:not(.logo) { color:var(--muted); font-size:11px; }
 .actions button:disabled { cursor:wait; opacity:.55; }
 .actions button:not(:disabled):hover { transform:translateY(-1px); }
 .primary { border:0; background:var(--ink); color:white; }.primary:hover { background:var(--green-dark); }
+.a4-button { border:0; background:var(--green); color:white; }.a4-button:hover { background:var(--green-dark); }
 .secondary { border:1px solid #ccd5cf; background:white; color:var(--ink); }.secondary:hover { border-color:#9eada3; }
 .actions svg { width:18px; height:18px; }
 .progress { margin-top:16px; padding:13px; background:white; border:1px solid var(--line); border-radius:11px; }
 .progress-head { display:flex; justify-content:space-between; margin-bottom:9px; font-size:11px; }.progress-head strong { color:var(--green); }
 .track { height:5px; overflow:hidden; background:#e5ebe7; border-radius:5px; }.track span { display:block; width:0; height:100%; background:var(--green); border-radius:5px; transition:width .25s; }
 .progress small { display:block; margin-top:8px; color:#89918c; font-size:9px; }
+.stop-button,.folder-button { width:100%; height:40px; display:flex; align-items:center; justify-content:center; gap:7px; border-radius:9px; font-weight:650; cursor:pointer; }
+.stop-button { margin-top:11px; border:1px solid #d8a7a7; background:#fff7f7; color:#923d3d; }
+.stop-button:not(:disabled):hover { background:#ffeded; border-color:#ca8585; }
+.stop-button:disabled { cursor:wait; opacity:.6; }
+.folder-button { margin-top:9px; border:1px solid #b9cabf; background:white; color:var(--green-dark); }
+.folder-button:hover { background:var(--soft); border-color:#91aa99; }
+.stop-button svg,.folder-button svg { width:16px; height:16px; }
 .message { margin:13px 0 0; padding:11px 12px; color:#8a3434; background:#fff0f0; border:1px solid #f0cccc; border-radius:9px; font-size:11px; line-height:1.5; }
 .message.success { color:#315c40; background:#edf7f0; border-color:#cde3d4; }
 footer { display:flex; align-items:flex-start; gap:7px; margin-top:18px; padding-top:15px; border-top:1px solid var(--line); color:#858e88; font-size:9.5px; line-height:1.45; }
