@@ -1,28 +1,6 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { chromium } from "playwright-core";
-
-const here = dirname(fileURLToPath(import.meta.url));
-const popupSource = readFileSync(resolve(here, "../popup.js"), "utf8");
-
-// popup.js is a plain browser script that touches DOM at load time, so it cannot
-// be imported. Lift the individual page-injected functions out of the real source
-// by brace matching, so these tests exercise exactly what ships.
-function extractFunction(name) {
-  const start = popupSource.indexOf(`function ${name}(`);
-  if (start < 0) throw new Error(`function ${name} not found in popup.js`);
-  let depth = 0;
-  for (let i = popupSource.indexOf("{", start); i < popupSource.length; i += 1) {
-    if (popupSource[i] === "{") depth += 1;
-    else if (popupSource[i] === "}") {
-      depth -= 1;
-      if (depth === 0) return popupSource.slice(start, i + 1);
-    }
-  }
-  throw new Error(`unbalanced braces while extracting ${name}`);
-}
+import { extractFunction } from "./extract-function.js";
 
 const injected = [
   "prepareScrollableArea",

@@ -638,6 +638,39 @@ function endCaptureControls() {
   stopButton.disabled = true;
 }
 
+// Split one screenshot into the canvas parts it spans. Kept pure so the
+// stitching geometry can be tested without a canvas.
+function planCaptureBlits({ visibleStart, visibleEnd, scale, sourceScale, maxPartHeight, outputHeight, sourceTop }) {
+  const blits = [];
+  let sourceY = sourceTop;
+  let destinationY = Math.round(visibleStart * scale);
+  // The offset and the row count are rounded independently, so on the last
+  // screen — where visibleEnd is clamped to the page height — their sum can land
+  // one row past outputHeight. Every slice then measures zero, `remaining` never
+  // reaches zero, and the popup's only thread spins forever: no timeout can fire
+  // and no error can surface. Clamp to the output rather than trust the two
+  // roundings to agree.
+  let remaining = Math.min(
+    Math.round((visibleEnd - visibleStart) * scale),
+    Math.max(0, outputHeight - destinationY),
+  );
+  while (remaining > 0) {
+    const partIndex = Math.floor(destinationY / maxPartHeight);
+    const localY = destinationY - partIndex * maxPartHeight;
+    const partHeight = Math.min(maxPartHeight, outputHeight - partIndex * maxPartHeight);
+    const height = Math.min(remaining, partHeight - localY);
+    // Belt and braces: a zero-height slice can never consume `remaining`, so
+    // stop instead of looping. Reachable only if outputHeight shrinks mid-capture.
+    if (height <= 0) break;
+    const sourceHeight = height * sourceScale / scale;
+    blits.push({ partIndex, localY, height, sourceY, sourceHeight });
+    sourceY += sourceHeight;
+    destinationY += height;
+    remaining -= height;
+  }
+  return blits;
+}
+
 async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options = {}) {
   const suppressPositionedFromFirstFrame = options.suppressPositionedFromFirstFrame === true;
   const screenshotFormat = options.screenshotFormat === "jpeg" ? "jpeg" : "png";
@@ -765,30 +798,29 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
     const usableVisibleHeight = atBottom ? metrics.visibleHeight : captureStep;
     const visibleEnd = Math.min(actualTop + usableVisibleHeight, metrics.totalHeight);
     if (visibleEnd > visibleStart) {
-      let sourceY = (metrics.top + visibleStart - actualTop) * sourceScale;
-      let destinationY = Math.round(visibleStart * scale);
-      let remaining = Math.round((visibleEnd - visibleStart) * scale);
-      while (remaining > 0) {
-        const partIndex = Math.floor(destinationY / maxPartHeight);
-        const localY = destinationY - partIndex * maxPartHeight;
-        const canvas = canvasForPart(partIndex);
-        const height = Math.min(remaining, canvas.height - localY);
+      const blits = planCaptureBlits({
+        visibleStart,
+        visibleEnd,
+        scale,
+        sourceScale,
+        maxPartHeight,
+        outputHeight,
+        sourceTop: (metrics.top + visibleStart - actualTop) * sourceScale,
+      });
+      for (const blit of blits) {
+        const canvas = canvasForPart(blit.partIndex);
         const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
-        const sourceHeight = height * sourceScale / scale;
         context.drawImage(
           image,
           Math.round(metrics.left * sourceScale),
-          sourceY,
+          blit.sourceY,
           Math.round(metrics.width * sourceScale),
-          sourceHeight,
+          blit.sourceHeight,
           0,
-          localY,
+          blit.localY,
           outputWidth,
-          height,
+          blit.height,
         );
-        sourceY += sourceHeight;
-        destinationY += height;
-        remaining -= height;
       }
       completedCss = visibleEnd;
       stopButton.disabled = false;
