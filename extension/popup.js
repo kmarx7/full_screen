@@ -194,6 +194,10 @@ function urlsShareOrigin(left, right) {
 }
 
 async function resolveCaptureContext(tabId) {
+  // Clear an abandoned run's leftovers in every frame before measuring anything.
+  // Elements it left hidden would otherwise skew scrollHeight and the frame scores.
+  await runInAllFrames(tabId, restoreCaptureTarget).catch(() => undefined);
+
   // Image-only modals often omit intrinsic image dimensions. Wait until those
   // images establish their layout so scrollHeight does not change mid-capture.
   await runInAllFrames(tabId, waitForCaptureLayout).catch(() => undefined);
@@ -233,6 +237,25 @@ async function resolveCaptureContext(tabId) {
 
 function prepareScrollableArea(outerFrameRect = null) {
   const marker = "data-fullsnap-capture-target";
+
+  // A previous run can end without restoring the page: restoreCaptureFrames()
+  // abandons the restore script after 1.5s. Every suppress helper skips elements
+  // that already carry the suppression marker, so leftovers would stay hidden for
+  // this entire capture and the page would be captured blank. Clear them first.
+  // This repeats restoreCaptureTarget() because injected functions are serialized
+  // one at a time and cannot call each other in the page.
+  for (const element of document.querySelectorAll("[data-fullsnap-suppressed-positioned]")) {
+    if (!(element instanceof HTMLElement)) continue;
+    if (element.hasAttribute("data-fullsnap-original-style-missing")) element.removeAttribute("style");
+    else element.setAttribute("style", element.getAttribute("data-fullsnap-original-style") ?? "");
+    element.removeAttribute("data-fullsnap-suppressed-positioned");
+    element.removeAttribute("data-fullsnap-original-style");
+    element.removeAttribute("data-fullsnap-original-style-missing");
+  }
+  for (const element of document.querySelectorAll("[data-fullsnap-probe-top], [data-fullsnap-probe-scroll]")) {
+    element.removeAttribute("data-fullsnap-probe-top");
+    element.removeAttribute("data-fullsnap-probe-scroll");
+  }
   document.querySelectorAll(`[${marker}]`).forEach((element) => element.removeAttribute(marker));
 
   const root = document.scrollingElement || document.documentElement;
@@ -558,7 +581,15 @@ async function restoreCaptureFrames(tabId) {
   if (activeCaptureFrameId !== 0) {
     restoreJobs.push(runInTab(tabId, restoreCaptureTarget, [], 0));
   }
-  await withTimeout(Promise.allSettled(restoreJobs), 1_500, "페이지 복원 시간이 초과되었습니다.").catch(() => undefined);
+  // The restore is capped so a slow page cannot hold up an already-finished file.
+  // When the cap wins, the page keeps this run's artifacts; the next run clears
+  // them in prepareScrollableArea() and resolveCaptureContext().
+  const outcome = await withTimeout(
+    Promise.allSettled(restoreJobs),
+    1_500,
+    "페이지 복원 시간이 초과되었습니다.",
+  ).catch((error) => error);
+  return Array.isArray(outcome) && outcome.every((job) => job.status === "fulfilled");
 }
 
 function safeFilename(value) {
