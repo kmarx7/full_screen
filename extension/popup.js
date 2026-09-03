@@ -12,8 +12,18 @@ const openFolderButton = document.querySelector("#openFolderButton");
 
 let stopRequested = false;
 let lastDownloadId = null;
+let activeCaptureFrameId = 0;
+let lastVisibleCaptureStartedAt = 0;
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function withTimeout(promise, timeoutMs, message) {
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
+}
 
 async function currentTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -24,6 +34,7 @@ async function currentTab() {
 
 async function initialize() {
   try {
+    document.querySelector("#extensionVersion").textContent = `현재 탭 전체 캡처 · v${chrome.runtime.getManifest().version}`;
     const tab = await currentTab();
     document.querySelector("#pageTitle").textContent = tab.title || "제목 없는 페이지";
     document.querySelector("#pageHost").textContent = new URL(tab.url).hostname;
@@ -57,32 +68,205 @@ function hideFeedback() {
   progress.hidden = true;
 }
 
-async function runInTab(tabId, func, args = []) {
-  const [result] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
-  if (!result) throw new Error("페이지에서 캡처 정보를 읽지 못했습니다.");
-  return result.result;
+async function runInTab(tabId, func, args = [], frameId = 0) {
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const execution = chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, func, args });
+      const [result] = await withTimeout(execution, 4_000, "페이지 스크립트 응답 시간이 초과되었습니다.");
+      if (!result) throw new Error("페이지에서 캡처 정보를 읽지 못했습니다.");
+      return result.result;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 0) await delay(250);
+    }
+  }
+  throw lastError;
 }
 
-function prepareScrollableArea() {
+async function runInAllFrames(tabId, func, args = []) {
+  return withTimeout(
+    chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func, args }),
+    6_000,
+    "페이지 프레임 분석 시간이 초과되었습니다.",
+  );
+}
+
+async function waitForCaptureLayout() {
+  const pendingImages = Array.from(document.images).filter((image) => !image.complete);
+  if (pendingImages.length > 0) {
+    await Promise.race([
+      Promise.allSettled(pendingImages.map((image) => image.decode?.() ?? new Promise((resolve) => {
+        image.addEventListener("load", resolve, { once: true });
+        image.addEventListener("error", resolve, { once: true });
+      }))),
+      new Promise((resolve) => setTimeout(resolve, 12_000)),
+    ]);
+  }
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
+function analyzeScrollableArea() {
+  const root = document.scrollingElement || document.documentElement;
+  const candidates = Array.from(document.querySelectorAll("body *")).filter((element) => {
+    if (!(element instanceof HTMLElement)) return false;
+    const rect = element.getBoundingClientRect();
+    if (element.scrollHeight <= element.clientHeight + 80 || rect.width <= 240 || rect.height <= 180) return false;
+
+    const originalTop = element.scrollTop;
+    const maxTop = element.scrollHeight - element.clientHeight;
+    const probeTop = originalTop < maxTop ? Math.min(maxTop, originalTop + 1) : Math.max(0, originalTop - 1);
+    element.scrollTop = probeTop;
+    const canScroll = Math.abs(element.scrollTop - originalTop) > 0;
+    element.scrollTop = originalTop;
+    return canScroll;
+  });
+  const score = (element) => {
+    const rect = element.getBoundingClientRect();
+    const visibleWidth = Math.min(rect.width, innerWidth);
+    const visibleHeight = Math.min(rect.height, innerHeight);
+    const scrollDistance = element.scrollHeight - element.clientHeight;
+    const largePanelBonus = rect.width >= innerWidth * 0.35 && rect.height >= innerHeight * 0.5 ? 3 : 1;
+    const kaggleNotebookBonus = /(^|\.)kaggle\.com$/i.test(location.hostname)
+      && rect.left < innerWidth * 0.7
+      && rect.right > innerWidth * 0.35
+      && rect.height >= innerHeight * 0.45 ? 3 : 1;
+    const smallPanelPenalty = rect.height < innerHeight * 0.35 ? 0.1 : 1;
+    return scrollDistance * visibleWidth * visibleHeight * largePanelBonus * kaggleNotebookBonus * smallPanelPenalty;
+  };
+  const nested = candidates.sort((a, b) => score(b) - score(a))[0];
+  const rootScrollable = root.scrollHeight > innerHeight + 80;
+  const rootScore = Math.max(0, root.scrollHeight - innerHeight) * innerWidth * innerHeight;
+  const target = nested && (!rootScrollable || score(nested) > rootScore * 0.6) ? nested : root;
+  const isRoot = target === root || target === document.documentElement || target === document.body;
+  const rect = isRoot ? { width: innerWidth, height: innerHeight } : target.getBoundingClientRect();
+  const visibleHeight = isRoot ? innerHeight : Math.min(rect.height, innerHeight - Math.max(0, rect.top));
+  const totalHeight = isRoot ? root.scrollHeight : target.scrollHeight;
+
+  return {
+    frameUrl: location.href,
+    isTopFrame: window === window.top,
+    width: Math.min(rect.width, innerWidth),
+    visibleHeight,
+    totalHeight,
+    scrollDistance: Math.max(0, totalHeight - visibleHeight),
+  };
+}
+
+function visibleIframeRects() {
+  return Array.from(document.querySelectorAll("iframe")).map((frame) => {
+    const rect = frame.getBoundingClientRect();
+    const left = Math.max(0, rect.left);
+    const top = Math.max(0, rect.top);
+    const right = Math.min(innerWidth, rect.right);
+    const bottom = Math.min(innerHeight, rect.bottom);
+    return {
+      src: frame.src,
+      title: frame.title,
+      viewportWidth: innerWidth,
+      viewportHeight: innerHeight,
+      left,
+      top,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
+    };
+  }).filter((frame) => frame.width > 240 && frame.height > 180);
+}
+
+function urlsReferToSameFrame(left, right) {
+  try {
+    const first = new URL(left);
+    const second = new URL(right);
+    first.hash = "";
+    second.hash = "";
+    return first.href === second.href;
+  } catch {
+    return left === right;
+  }
+}
+
+function urlsShareOrigin(left, right) {
+  try {
+    return new URL(left).origin === new URL(right).origin;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveCaptureContext(tabId) {
+  // Image-only modals often omit intrinsic image dimensions. Wait until those
+  // images establish their layout so scrollHeight does not change mid-capture.
+  await runInAllFrames(tabId, waitForCaptureLayout).catch(() => undefined);
+
+  let analyses;
+  try {
+    analyses = await runInAllFrames(tabId, analyzeScrollableArea);
+  } catch {
+    analyses = [];
+  }
+
+  const iframeRects = await runInTab(tabId, visibleIframeRects).catch(() => []);
+  const notebookFrameRect = iframeRects.find((frame) => /notebook/i.test(frame.title));
+  const candidates = analyses.flatMap((injection) => {
+    const analysis = injection.result;
+    if (!analysis || analysis.width <= 0 || analysis.visibleHeight <= 0 || analysis.totalHeight <= 0) return [];
+    if (injection.frameId === 0) {
+      return [{ frameId: 0, analysis, outerFrameRect: null, score: analysis.totalHeight * analysis.width }];
+    }
+
+    const outerFrameRect = iframeRects.find((frame) => urlsReferToSameFrame(frame.src, analysis.frameUrl))
+      ?? iframeRects.find((frame) => urlsShareOrigin(frame.src, analysis.frameUrl))
+      ?? (/kaggleusercontent\.com$/i.test(new URL(analysis.frameUrl).hostname) ? notebookFrameRect : null)
+      ?? (iframeRects.length === 1 ? iframeRects[0] : null);
+    if (!outerFrameRect || analysis.scrollDistance <= 80) return [];
+    const visibleWidth = Math.min(analysis.width, outerFrameRect.width);
+    const visibleHeight = Math.min(analysis.visibleHeight, outerFrameRect.height);
+    const notebookBoost = /notebook/i.test(outerFrameRect.title) ? 4 : 1;
+    const score = analysis.totalHeight * visibleWidth * Math.min(1, visibleHeight / Math.max(1, analysis.visibleHeight)) * notebookBoost;
+    return [{ frameId: injection.frameId, analysis, outerFrameRect, score }];
+  });
+
+  const selected = candidates.sort((a, b) => b.score - a.score)[0] ?? { frameId: 0, outerFrameRect: null };
+  const metrics = await runInTab(tabId, prepareScrollableArea, [selected.outerFrameRect], selected.frameId);
+  return { frameId: selected.frameId, metrics };
+}
+
+function prepareScrollableArea(outerFrameRect = null) {
   const marker = "data-fullsnap-capture-target";
   document.querySelectorAll(`[${marker}]`).forEach((element) => element.removeAttribute(marker));
 
   const root = document.scrollingElement || document.documentElement;
   const candidates = Array.from(document.querySelectorAll("body *")).filter((element) => {
     if (!(element instanceof HTMLElement)) return false;
-    const style = getComputedStyle(element);
-    const scrollable = /(auto|scroll)/.test(`${style.overflowY} ${style.overflow}`);
     const rect = element.getBoundingClientRect();
-    return scrollable && element.scrollHeight > element.clientHeight + 80 && rect.width > 240 && rect.height > 180;
+    if (element.scrollHeight <= element.clientHeight + 80 || rect.width <= 240 || rect.height <= 180) return false;
+
+    const originalTop = element.scrollTop;
+    const maxTop = element.scrollHeight - element.clientHeight;
+    const probeTop = originalTop < maxTop ? Math.min(maxTop, originalTop + 1) : Math.max(0, originalTop - 1);
+    element.scrollTop = probeTop;
+    const canScroll = Math.abs(element.scrollTop - originalTop) > 0;
+    element.scrollTop = originalTop;
+    return canScroll;
   });
 
   const score = (element) => {
     const rect = element.getBoundingClientRect();
-    return element.scrollHeight * Math.min(rect.width, innerWidth) * Math.min(rect.height / innerHeight, 1);
+    const visibleWidth = Math.min(rect.width, innerWidth);
+    const visibleHeight = Math.min(rect.height, innerHeight);
+    const scrollDistance = element.scrollHeight - element.clientHeight;
+    const largePanelBonus = rect.width >= innerWidth * 0.35 && rect.height >= innerHeight * 0.5 ? 3 : 1;
+    const kaggleNotebookBonus = /(^|\.)kaggle\.com$/i.test(location.hostname)
+      && rect.left < innerWidth * 0.7
+      && rect.right > innerWidth * 0.35
+      && rect.height >= innerHeight * 0.45 ? 3 : 1;
+    const smallPanelPenalty = rect.height < innerHeight * 0.35 ? 0.1 : 1;
+    return scrollDistance * visibleWidth * visibleHeight * largePanelBonus * kaggleNotebookBonus * smallPanelPenalty;
   };
   const nested = candidates.sort((a, b) => score(b) - score(a))[0];
   const rootScrollable = root.scrollHeight > innerHeight + 80;
-  const target = nested && (!rootScrollable || score(nested) > root.scrollHeight * innerWidth * 0.6) ? nested : root;
+  const rootScore = Math.max(0, root.scrollHeight - innerHeight) * innerWidth * innerHeight;
+  const target = nested && (!rootScrollable || score(nested) > rootScore * 0.6) ? nested : root;
 
   document.querySelector("#fullsnap-capture-style")?.remove();
   const captureStyle = document.createElement("style");
@@ -90,6 +274,9 @@ function prepareScrollableArea() {
   captureStyle.textContent = `
     html, body, [data-fullsnap-capture-target], [data-fullsnap-capture-target] * {
       scrollbar-width: none !important;
+    }
+    html, body, [data-fullsnap-capture-target] {
+      overflow-x: hidden !important;
     }
     html::-webkit-scrollbar,
     body::-webkit-scrollbar,
@@ -106,17 +293,24 @@ function prepareScrollableArea() {
   const isRoot = target === root || target === document.documentElement || target === document.body;
   if (isRoot) window.scrollTo(0, 0); else target.scrollTop = 0;
   const rect = isRoot ? { left: 0, top: 0, width: innerWidth, height: innerHeight } : target.getBoundingClientRect();
+  const frameLeft = outerFrameRect?.left ?? 0;
+  const frameTop = outerFrameRect?.top ?? 0;
+  const frameWidth = outerFrameRect?.width ?? innerWidth;
+  const frameHeight = outerFrameRect?.height ?? innerHeight;
+  const localLeft = Math.max(0, rect.left);
+  const localTop = Math.max(0, rect.top);
 
   return {
     isRoot,
     title: document.title || "fullsnap",
-    viewportWidth: innerWidth,
-    viewportHeight: innerHeight,
-    left: Math.max(0, rect.left),
-    top: Math.max(0, rect.top),
-    width: Math.min(rect.width, innerWidth - Math.max(0, rect.left)),
-    visibleHeight: Math.min(rect.height, innerHeight - Math.max(0, rect.top)),
+    viewportWidth: outerFrameRect?.viewportWidth ?? innerWidth,
+    viewportHeight: outerFrameRect?.viewportHeight ?? innerHeight,
+    left: frameLeft + localLeft,
+    top: frameTop + localTop,
+    width: Math.min(rect.width, innerWidth - localLeft, frameWidth - localLeft),
+    visibleHeight: Math.min(rect.height, innerHeight - localTop, frameHeight - localTop),
     totalHeight: isRoot ? root.scrollHeight : target.scrollHeight,
+    clientHeight: isRoot ? innerHeight : target.clientHeight,
   };
 }
 
@@ -126,9 +320,62 @@ async function scrollCaptureTarget(top) {
   const root = document.scrollingElement || document.documentElement;
   const isRoot = target === root || target === document.documentElement || target === document.body;
   if (isRoot) window.scrollTo({ top, behavior: "instant" }); else target.scrollTo({ top, behavior: "instant" });
-  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  await new Promise((resolve) => setTimeout(resolve, 420));
-  return isRoot ? window.scrollY : target.scrollTop;
+  // A nested requestAnimationFrame can be throttled indefinitely on some
+  // image-heavy modals while the extension popup owns focus.
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  const totalHeight = isRoot ? root.scrollHeight : target.scrollHeight;
+  const clientHeight = isRoot ? innerHeight : target.clientHeight;
+  return {
+    top: isRoot ? window.scrollY : target.scrollTop,
+    totalHeight,
+    clientHeight,
+    maxScrollTop: Math.max(0, totalHeight - clientHeight),
+  };
+}
+
+function captureVisibleTabOnce(tab, captureOptions) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timeoutId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Chrome 화면 캡처가 4초 안에 응답하지 않았습니다."));
+    }, 4_000);
+
+    chrome.runtime.sendMessage({
+      type: "fullsnap:capture-visible-tab",
+      windowId: tab.windowId,
+      options: captureOptions,
+    }, (response) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      const apiError = chrome.runtime.lastError;
+      if (apiError) reject(new Error(apiError.message));
+      else if (!response?.ok) reject(new Error(response?.error || "Chrome에서 화면 이미지를 반환하지 않았습니다."));
+      else resolve(response.dataUrl);
+    });
+  });
+}
+
+async function captureVisibleTabWithRetry(tab, format = "png", quality = 100, onRetry) {
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const captureOptions = format === "jpeg" ? { format, quality } : { format: "png" };
+      const elapsed = performance.now() - lastVisibleCaptureStartedAt;
+      if (elapsed < 800) await delay(800 - elapsed);
+      lastVisibleCaptureStartedAt = performance.now();
+      return await captureVisibleTabOnce(tab, captureOptions);
+    } catch (error) {
+      lastError = error;
+      if (attempt === 0) {
+        onRetry?.();
+        await delay(800);
+      }
+    }
+  }
+  throw lastError;
 }
 
 function suppressRepeatedPositionedElements() {
@@ -165,6 +412,123 @@ function suppressRepeatedPositionedElements() {
   return suppressedCount;
 }
 
+function suppressCustomScrollbars() {
+  const target = document.querySelector("[data-fullsnap-capture-target]");
+  if (!target) return 0;
+
+  const marker = "data-fullsnap-suppressed-positioned";
+  const originalStyle = "data-fullsnap-original-style";
+  const missingStyle = "data-fullsnap-original-style-missing";
+  const selectors = [
+    "[role='scrollbar']",
+    "[class*='scrollbar' i]",
+    "[class*='scroll-bar' i]",
+    "[data-testid*='scrollbar' i]",
+    "[data-testid*='scroll-bar' i]",
+  ];
+  let suppressedCount = 0;
+
+  for (const element of target.querySelectorAll(selectors.join(","))) {
+    if (!(element instanceof HTMLElement) || element.hasAttribute(marker)) continue;
+    const rect = element.getBoundingClientRect();
+    const horizontalBar = rect.width >= 120 && rect.height > 0 && rect.height <= 40;
+    const verticalBar = rect.height >= 120 && rect.width > 0 && rect.width <= 40;
+    if (!horizontalBar && !verticalBar) continue;
+
+    const inlineStyle = element.getAttribute("style");
+    if (inlineStyle === null) element.setAttribute(missingStyle, "true");
+    else element.setAttribute(originalStyle, inlineStyle);
+    element.setAttribute(marker, "true");
+    element.style.setProperty("visibility", "hidden", "important");
+    suppressedCount += 1;
+  }
+
+  return suppressedCount;
+}
+
+function suppressTopFrameOverlays(captureRect) {
+  const marker = "data-fullsnap-suppressed-positioned";
+  const originalStyle = "data-fullsnap-original-style";
+  const missingStyle = "data-fullsnap-original-style-missing";
+  const captureRight = captureRect.left + captureRect.width;
+  const captureBottom = captureRect.top + captureRect.height;
+  let suppressedCount = 0;
+
+  for (const element of document.querySelectorAll("body *")) {
+    if (!(element instanceof HTMLElement) || element instanceof HTMLIFrameElement || element.hasAttribute(marker)) continue;
+    const style = getComputedStyle(element);
+    if (style.position !== "fixed" && style.position !== "sticky") continue;
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) continue;
+
+    const rect = element.getBoundingClientRect();
+    const overlapsCapture = rect.right > captureRect.left
+      && rect.bottom > captureRect.top
+      && rect.left < captureRight
+      && rect.top < captureBottom;
+    const overlaySized = rect.height <= innerHeight * 0.5 || rect.width <= innerWidth * 0.5;
+    if (!overlapsCapture || !overlaySized || rect.width <= 0 || rect.height <= 0) continue;
+
+    const inlineStyle = element.getAttribute("style");
+    if (inlineStyle === null) element.setAttribute(missingStyle, "true");
+    else element.setAttribute(originalStyle, inlineStyle);
+    element.setAttribute(marker, "true");
+    element.style.setProperty("visibility", "hidden", "important");
+    suppressedCount += 1;
+  }
+
+  return suppressedCount;
+}
+
+function suppressStationaryInteractiveOverlays(currentScrollTop) {
+  const target = document.querySelector("[data-fullsnap-capture-target]");
+  if (!target) return 0;
+
+  const marker = "data-fullsnap-suppressed-positioned";
+  const originalStyle = "data-fullsnap-original-style";
+  const missingStyle = "data-fullsnap-original-style-missing";
+  const probeTop = "data-fullsnap-probe-top";
+  const probeScroll = "data-fullsnap-probe-scroll";
+  const targetRect = target.getBoundingClientRect();
+  let suppressedCount = 0;
+
+  for (const element of document.querySelectorAll("body *")) {
+    if (!(element instanceof HTMLElement) || element === target || element.contains(target) || element.hasAttribute(marker)) continue;
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) continue;
+
+    const rect = element.getBoundingClientRect();
+    const overlapsTarget = rect.right > targetRect.left
+      && rect.bottom > targetRect.top
+      && rect.left < targetRect.right
+      && rect.top < targetRect.bottom;
+    const toolbarShape = rect.width >= Math.min(320, targetRect.width * 0.35)
+      && rect.height >= 24
+      && rect.height <= 180;
+    const interactiveCount = element.querySelectorAll("button, a, [role='button']").length;
+    if (!overlapsTarget || !toolbarShape || interactiveCount < 2) continue;
+
+    const previousTop = Number.parseFloat(element.getAttribute(probeTop) ?? "NaN");
+    const previousScroll = Number.parseFloat(element.getAttribute(probeScroll) ?? "NaN");
+    const movedThroughDocument = Number.isFinite(previousScroll) && Math.abs(currentScrollTop - previousScroll) > 80;
+    const stayedOnScreen = Number.isFinite(previousTop) && Math.abs(rect.top - previousTop) < 4;
+
+    if (movedThroughDocument && stayedOnScreen) {
+      const inlineStyle = element.getAttribute("style");
+      if (inlineStyle === null) element.setAttribute(missingStyle, "true");
+      else element.setAttribute(originalStyle, inlineStyle);
+      element.setAttribute(marker, "true");
+      element.style.setProperty("visibility", "hidden", "important");
+      suppressedCount += 1;
+      continue;
+    }
+
+    element.setAttribute(probeTop, String(rect.top));
+    element.setAttribute(probeScroll, String(currentScrollTop));
+  }
+
+  return suppressedCount;
+}
+
 function restoreCaptureTarget() {
   const target = document.querySelector("[data-fullsnap-capture-target]");
   if (target) {
@@ -182,7 +546,19 @@ function restoreCaptureTarget() {
     element.removeAttribute("data-fullsnap-original-style");
     element.removeAttribute("data-fullsnap-original-style-missing");
   }
+  for (const element of document.querySelectorAll("[data-fullsnap-probe-top], [data-fullsnap-probe-scroll]")) {
+    element.removeAttribute("data-fullsnap-probe-top");
+    element.removeAttribute("data-fullsnap-probe-scroll");
+  }
   document.querySelector("#fullsnap-capture-style")?.remove();
+}
+
+async function restoreCaptureFrames(tabId) {
+  const restoreJobs = [runInTab(tabId, restoreCaptureTarget, [], activeCaptureFrameId)];
+  if (activeCaptureFrameId !== 0) {
+    restoreJobs.push(runInTab(tabId, restoreCaptureTarget, [], 0));
+  }
+  await withTimeout(Promise.allSettled(restoreJobs), 1_500, "페이지 복원 시간이 초과되었습니다.").catch(() => undefined);
 }
 
 function safeFilename(value) {
@@ -198,11 +574,16 @@ function imageFromDataUrl(dataUrl) {
   });
 }
 
-function canvasBlob(canvas) {
-  return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("PNG 파일을 만들지 못했습니다.")), "image/png"));
+function canvasBlob(canvas, type = "image/png", quality) {
+  return new Promise((resolve, reject) => canvas.toBlob(
+    (blob) => blob ? resolve(blob) : reject(new Error("이미지 파일을 만들지 못했습니다.")),
+    type,
+    quality,
+  ));
 }
 
 async function downloadCanvas(canvas, filename) {
+  await delay(30);
   const blob = await canvasBlob(canvas);
   return downloadBlob(blob, filename);
 }
@@ -228,16 +609,26 @@ function endCaptureControls() {
 
 async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options = {}) {
   const suppressPositionedFromFirstFrame = options.suppressPositionedFromFirstFrame === true;
+  const screenshotFormat = options.screenshotFormat === "jpeg" ? "jpeg" : "png";
+  const screenshotQuality = Number.isFinite(options.screenshotQuality) ? options.screenshotQuality : 100;
+  const requestedPartHeight = Number.isFinite(options.maxPartHeight) ? options.maxPartHeight : 28_000;
   beginCaptureControls();
   showProgress("스크롤 영역 분석 중", 3);
-  const metrics = await runInTab(tab.id, prepareScrollableArea);
+  const context = await resolveCaptureContext(tab.id);
+  activeCaptureFrameId = context.frameId;
+  const metrics = context.metrics;
   if (!metrics || metrics.totalHeight <= 0 || metrics.width <= 0 || metrics.visibleHeight <= 0) {
     throw new Error("캡처 가능한 스크롤 영역이 없습니다.");
   }
 
-  const estimatedScreens = Math.max(1, Math.ceil(metrics.totalHeight / metrics.visibleHeight));
-  const maxScrollTop = Math.max(0, metrics.totalHeight - metrics.visibleHeight);
-  const maxCaptureAttempts = estimatedScreens * 3 + 10;
+  let maxScrollTop = Math.max(0, metrics.totalHeight - metrics.clientHeight);
+  // Cross-origin notebook iframes can paint their horizontal scrollbar into
+  // the bottom edge of every screenshot. Overlap adjacent frames and discard
+  // that edge so it can never become a dark seam in the stitched output.
+  const seamGuardCss = activeCaptureFrameId === 0 ? 0 : Math.min(24, Math.floor(metrics.visibleHeight * 0.05));
+  const captureStep = Math.max(1, metrics.visibleHeight - seamGuardCss);
+  const guardedEstimatedScreens = Math.max(1, Math.ceil(metrics.totalHeight / captureStep));
+  const maxCaptureAttempts = guardedEstimatedScreens * 3 + 10;
 
   let scale = 1;
   let sourceScale = 1;
@@ -245,10 +636,11 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
   let outputWidth = 0;
   let outputHeight = 0;
   let canvases = [];
-  const maxPartHeight = 28_000;
+  const maxPartHeight = Math.max(2_000, requestedPartHeight);
   let completedCss = 0;
   let nextPartToFlush = 0;
   let suppressedPositionedCount = 0;
+  let suppressedScrollbarCount = 0;
 
   function canvasForPart(partIndex) {
     if (!canvases[partIndex]) {
@@ -265,24 +657,61 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
 
   let index = 0;
   while (completedCss < metrics.totalHeight && index < maxCaptureAttempts) {
+    const startingPercent = Math.min(93, Math.round((completedCss / metrics.totalHeight) * 90) + 4);
+    showProgress(`화면 ${index + 1} · 다음 위치로 이동 중`, startingPercent);
+    await delay(30);
     const requestedTop = Math.min(completedCss, maxScrollTop);
-    let actualTop = await runInTab(tab.id, scrollCaptureTarget, [requestedTop]);
+    let scrollState = await runInTab(tab.id, scrollCaptureTarget, [requestedTop], activeCaptureFrameId);
+    let actualTop = scrollState.top;
+
+    // Re-read the browser's real scroll limit. Nested modal viewports can have
+    // a clientHeight that differs from their clipped on-screen capture height.
+    maxScrollTop = scrollState.maxScrollTop;
+    const layoutShrank = scrollState.totalHeight < metrics.totalHeight - 0.5;
+    if ((index === 0 || layoutShrank) && Math.abs(scrollState.totalHeight - metrics.totalHeight) > 0.5) {
+      metrics.totalHeight = scrollState.totalHeight;
+      if (outputHeight > 0) outputHeight = Math.max(1, Math.round(metrics.totalHeight * scale));
+    }
+    if (completedCss >= metrics.totalHeight - 0.5) {
+      completedCss = metrics.totalHeight;
+      showProgress(`화면 ${index} · 전체 캡처 완료`, 94);
+      break;
+    }
 
     // Some pages snap or asynchronously adjust their scroll position. Retry the
     // first uncovered row so a jump can never leave a black band in the output.
     if (actualTop > completedCss + 2) {
-      actualTop = await runInTab(tab.id, scrollCaptureTarget, [completedCss]);
+      scrollState = await runInTab(tab.id, scrollCaptureTarget, [Math.min(completedCss, maxScrollTop)], activeCaptureFrameId);
+      actualTop = scrollState.top;
+      maxScrollTop = scrollState.maxScrollTop;
     }
     if (actualTop > completedCss + 2) {
       throw new Error("페이지가 캡처 위치를 건너뛰어 연속 이미지를 만들 수 없습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.");
     }
+    const reachedBottom = actualTop >= scrollState.maxScrollTop - 1;
 
+    suppressedScrollbarCount += await runInTab(tab.id, suppressCustomScrollbars, [], activeCaptureFrameId);
+    suppressedPositionedCount += await runInTab(tab.id, suppressStationaryInteractiveOverlays, [actualTop], activeCaptureFrameId);
     if (index > 0 || suppressPositionedFromFirstFrame) {
-      suppressedPositionedCount += await runInTab(tab.id, suppressRepeatedPositionedElements);
+      suppressedPositionedCount += await runInTab(tab.id, suppressRepeatedPositionedElements, [], activeCaptureFrameId);
+      if (activeCaptureFrameId !== 0) {
+        suppressedPositionedCount += await runInTab(tab.id, suppressTopFrameOverlays, [{
+          left: metrics.left,
+          top: metrics.top,
+          width: metrics.width,
+          height: metrics.visibleHeight,
+        }], 0);
+      }
     }
     await delay(180);
-    const screenshot = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-    const image = await imageFromDataUrl(screenshot);
+    showProgress(`화면 ${index + 1} · 캡처 중`, startingPercent);
+    let screenshot = await captureVisibleTabWithRetry(
+      tab,
+      screenshotFormat,
+      screenshotQuality,
+      () => showProgress(`화면 ${index + 1} · 캡처 재시도 중`, startingPercent),
+    );
+    const image = await withTimeout(imageFromDataUrl(screenshot), 12_000, "마지막 화면 이미지를 처리하지 못했습니다.");
 
     if (index === 0) {
       sourceScale = image.width / metrics.viewportWidth;
@@ -301,7 +730,9 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
 
     const previousCompletedCss = completedCss;
     const visibleStart = Math.max(actualTop, completedCss);
-    const visibleEnd = Math.min(actualTop + metrics.visibleHeight, metrics.totalHeight);
+    const atBottom = reachedBottom;
+    const usableVisibleHeight = atBottom ? metrics.visibleHeight : captureStep;
+    const visibleEnd = Math.min(actualTop + usableVisibleHeight, metrics.totalHeight);
     if (visibleEnd > visibleStart) {
       let sourceY = (metrics.top + visibleStart - actualTop) * sourceScale;
       let destinationY = Math.round(visibleStart * scale);
@@ -331,6 +762,8 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
       completedCss = visibleEnd;
       stopButton.disabled = false;
     }
+    image.removeAttribute("src");
+    screenshot = null;
 
     if (completedCss <= previousCompletedCss + 0.5 && !stopRequested) {
       throw new Error("스크롤이 다음 캡처 위치로 이동하지 않았습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.");
@@ -344,9 +777,8 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
         nextPartToFlush += 1;
       }
     }
-    const screenTotal = Math.max(estimatedScreens, index + 1);
     const percent = Math.min(94, Math.round((completedCss / metrics.totalHeight) * 90) + 4);
-    showProgress(`화면 ${index + 1}/${screenTotal} 캡처 중`, percent);
+    showProgress(`화면 ${index + 1} · ${percent}% 완료`, percent);
     if (stopRequested) break;
     index += 1;
   }
@@ -355,12 +787,16 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
     throw new Error("페이지 전체를 연속으로 캡처하지 못했습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.");
   }
 
-  await runInTab(tab.id, restoreCaptureTarget);
+  showProgress("캡처 완료 · 페이지 복원 중", 94);
+  await delay(30);
+  await restoreCaptureFrames(tab.id);
   const wasStopped = stopRequested && completedCss < metrics.totalHeight;
   if (wasStopped) outputHeight = Math.max(1, Math.round(completedCss * scale));
   const partCount = Math.ceil(outputHeight / maxPartHeight);
 
   if (onPartReady) {
+    showProgress("캡처 완료 · 파일 변환 준비 중", 95);
+    await delay(0);
     while (nextPartToFlush < partCount) {
       const isLast = nextPartToFlush === partCount - 1;
       let canvas = canvasForPart(nextPartToFlush);
@@ -396,7 +832,7 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
       canvases[lastIndex] = cropped;
     }
   }
-  return { canvases, metrics, outputWidth, outputHeight, scale, wasDownscaled, wasStopped, partCount, suppressedPositionedCount };
+  return { canvases, metrics, outputWidth, outputHeight, scale, wasDownscaled, wasStopped, partCount, suppressedPositionedCount, suppressedScrollbarCount };
 }
 
 async function capturePng() {
@@ -406,102 +842,37 @@ async function capturePng() {
   try {
     tab = await currentTab();
     let savedPartCount = 0;
-    const capture = await capturePageCanvases(tab, async (canvas, index, metrics) => {
-      showProgress(`PNG ${index + 1}번 조각 저장 중`, 96);
-      const partNumber = String(index + 1).padStart(3, "0");
-      lastDownloadId = await downloadCanvas(canvas, `FullSnap/${safeFilename(metrics.title)}-part-${partNumber}.png`);
-      savedPartCount += 1;
-    });
-    const { wasDownscaled, wasStopped, suppressedPositionedCount } = capture;
+    const capture = await capturePageCanvases(
+      tab,
+      async (canvas, index, metrics) => {
+        showProgress(`PNG ${index + 1}번 조각 압축·저장 중`, 96);
+        const partNumber = String(index + 1).padStart(3, "0");
+        lastDownloadId = await downloadCanvas(canvas, `FullSnap/${safeFilename(metrics.title)}-part-${partNumber}.png`);
+        savedPartCount += 1;
+      },
+      1,
+      {
+        // Keep lossless PNG encoding responsive by releasing completed bitmap
+        // sections throughout capture instead of encoding one very tall canvas.
+        maxPartHeight: 4_000,
+      },
+    );
+    const { wasDownscaled, wasStopped, suppressedPositionedCount, suppressedScrollbarCount } = capture;
     showProgress("완료", 100);
     const resolutionNote = wasDownscaled ? " 브라우저 메모리 한도에 맞춰 해상도를 자동 조정했습니다." : "";
     const fixedElementNote = suppressedPositionedCount > 0 ? ` 반복되는 고정 요소 ${suppressedPositionedCount}개를 제거했습니다.` : "";
+    const scrollbarNote = suppressedScrollbarCount > 0 ? ` 스크롤바 ${suppressedScrollbarCount}개를 제거했습니다.` : "";
     const resultMessage = wasStopped
       ? `요청한 위치까지 PNG ${savedPartCount}개로 저장했습니다.`
       : (savedPartCount > 1 ? `페이지가 길어 PNG ${savedPartCount}개로 나누어 저장했습니다.` : "전체 영역을 고화질 PNG로 저장했습니다.");
-    showMessage(resultMessage + fixedElementNote + resolutionNote, true);
+    showMessage(resultMessage + fixedElementNote + scrollbarNote + resolutionNote, true);
   } catch (error) {
-    if (tab?.id) await runInTab(tab.id, restoreCaptureTarget).catch(() => undefined);
+    if (tab?.id) await restoreCaptureFrames(tab.id);
     showMessage(error instanceof Error ? error.message : "캡처 중 오류가 발생했습니다.");
   } finally {
     endCaptureControls();
     setBusy(false);
   }
-}
-
-function renderCanvasSlice(canvases, outputWidth, startY, sliceHeight) {
-  const slice = document.createElement("canvas");
-  slice.width = outputWidth;
-  slice.height = sliceHeight;
-  const context = slice.getContext("2d", { alpha: false, willReadFrequently: true });
-  context.fillStyle = "#ffffff";
-  context.fillRect(0, 0, outputWidth, sliceHeight);
-
-  let sourceTop = 0;
-  for (const canvas of canvases) {
-    const sourceBottom = sourceTop + canvas.height;
-    const overlapTop = Math.max(startY, sourceTop);
-    const overlapBottom = Math.min(startY + sliceHeight, sourceBottom);
-    if (overlapBottom > overlapTop) {
-      const height = overlapBottom - overlapTop;
-      context.drawImage(canvas, 0, overlapTop - sourceTop, outputWidth, height, 0, overlapTop - startY, outputWidth, height);
-    }
-    sourceTop = sourceBottom;
-    if (sourceTop >= startY + sliceHeight) break;
-  }
-  return slice;
-}
-
-function findNaturalSliceHeight(canvas, startY, idealHeight, scale = 1) {
-  const remaining = canvas.height - startY;
-  if (remaining <= idealHeight) return remaining;
-
-  const minimumHeight = Math.max(1, Math.floor(idealHeight * 0.78));
-  const searchStart = startY + minimumHeight;
-  const searchEnd = Math.min(canvas.height, startY + idealHeight);
-  const searchHeight = searchEnd - searchStart;
-  if (searchHeight <= 0) return Math.min(idealHeight, remaining);
-
-  const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
-  let pixels;
-  try {
-    pixels = context.getImageData(0, searchStart, canvas.width, searchHeight).data;
-  } catch {
-    return Math.min(idealHeight, remaining);
-  }
-
-  const left = Math.floor(canvas.width * 0.12);
-  const right = Math.max(left + 1, Math.ceil(canvas.width * 0.88));
-  const sampleStep = Math.max(2, Math.round(4 * scale));
-  const samplesPerRow = Math.max(1, Math.ceil((right - left) / sampleStep));
-  const allowedInk = Math.max(1, Math.floor(samplesPerRow * 0.006));
-  const requiredBlankRows = Math.max(6, Math.round(8 * scale));
-  let blankRows = 0;
-
-  for (let y = searchHeight - 1; y >= 0; y -= 1) {
-    let ink = 0;
-    for (let x = left; x < right; x += sampleStep) {
-      const offset = (y * canvas.width + x) * 4;
-      const red = pixels[offset];
-      const green = pixels[offset + 1];
-      const blue = pixels[offset + 2];
-      const alpha = pixels[offset + 3];
-      const luminance = (red * 299 + green * 587 + blue * 114) / 1000;
-      const colorSpread = Math.max(red, green, blue) - Math.min(red, green, blue);
-      if (alpha > 20 && (luminance < 238 || colorSpread > 20)) ink += 1;
-      if (ink > allowedInk) break;
-    }
-
-    if (ink <= allowedInk) blankRows += 1;
-    else blankRows = 0;
-
-    if (blankRows >= requiredBlankRows) {
-      const bandMiddle = y + Math.floor(blankRows / 2);
-      return Math.max(minimumHeight, searchStart + bandMiddle - startY);
-    }
-  }
-
-  return Math.min(idealHeight, remaining);
 }
 
 function createA4PdfWriter(baseName) {
@@ -518,6 +889,7 @@ function createA4PdfWriter(baseName) {
   let pagesInFile = 0;
   let totalPages = 0;
   let fileCount = 0;
+  let imageSequence = 0;
 
   function ensurePdf() {
     if (!pdf) pdf = new JsPdf({ orientation: "portrait", unit: "mm", format: "a4", compress: true });
@@ -528,6 +900,7 @@ function createA4PdfWriter(baseName) {
     if (!pdf || pagesInFile === 0) return;
     fileCount += 1;
     showProgress(`A4 PDF ${fileCount}번 파일 저장 중`, 96);
+    await delay(30);
     const partNumber = String(fileCount).padStart(3, "0");
     lastDownloadId = await downloadBlob(pdf.output("blob"), `FullSnap/${baseName}-A4-part-${partNumber}.pdf`);
     pdf = null;
@@ -537,29 +910,40 @@ function createA4PdfWriter(baseName) {
 
   async function addCanvas(canvas, capture) {
     const pagePixelHeight = Math.max(1, Math.floor(capture.outputWidth * contentHeightMm / contentWidthMm));
-    const minimumLastPageHeight = Math.floor(pagePixelHeight * 0.28);
+    const renderedImageHeightMm = canvas.height / capture.outputWidth * contentWidthMm;
+    const imageAlias = `fullsnap-${imageSequence}`;
+    imageSequence += 1;
+    showProgress("A4 PDF 이미지 압축 중", 95);
+    await delay(30);
+    const imageBlob = await canvasBlob(canvas, "image/jpeg", 0.96);
+    const imageBytes = new Uint8Array(await imageBlob.arrayBuffer());
     let startY = 0;
 
     while (startY < canvas.height) {
       if (pagesInFile >= maxPagesPerFile) await saveCurrentFile();
-      const remaining = canvas.height - startY;
-      let idealHeight = Math.min(pagePixelHeight, remaining);
-      if (remaining > pagePixelHeight && remaining - pagePixelHeight < minimumLastPageHeight) {
-        idealHeight = Math.max(Math.floor(pagePixelHeight * 0.72), remaining - minimumLastPageHeight);
-      }
-      const sliceHeight = findNaturalSliceHeight(canvas, startY, idealHeight, capture.scale);
-      const slice = renderCanvasSlice([canvas], capture.outputWidth, startY, sliceHeight);
-      const renderedHeightMm = sliceHeight / capture.outputWidth * contentWidthMm;
+      showProgress(`A4 PDF ${totalPages + 1}페이지 생성 중`, 95);
+      await delay(30);
       const activePdf = ensurePdf();
       if (pagesInFile > 0) activePdf.addPage("a4", "portrait");
-      activePdf.addImage(slice, "PNG", marginMm, marginMm, contentWidthMm, renderedHeightMm, undefined, "FAST");
-      slice.width = 1;
-      slice.height = 1;
+      const offsetMm = startY / capture.outputWidth * contentWidthMm;
+      activePdf.addImage(
+        imageBytes,
+        "JPEG",
+        marginMm,
+        marginMm - offsetMm,
+        contentWidthMm,
+        renderedImageHeightMm,
+        imageAlias,
+        "FAST",
+      );
+      activePdf.setFillColor(255, 255, 255);
+      activePdf.rect(0, 0, pageWidthMm, marginMm, "F");
+      activePdf.rect(0, pageHeightMm - marginMm, pageWidthMm, marginMm, "F");
+      activePdf.rect(0, 0, marginMm, pageHeightMm, "F");
+      activePdf.rect(pageWidthMm - marginMm, 0, marginMm, pageHeightMm, "F");
       pagesInFile += 1;
       totalPages += 1;
-      showProgress(`A4 PDF ${totalPages}페이지 생성 중`, 95);
-      await delay(0);
-      startY += sliceHeight;
+      startY += pagePixelHeight;
     }
     canvas.width = 1;
     canvas.height = 1;
@@ -584,14 +968,21 @@ async function captureA4Pdf() {
       tab,
       async (canvas, _index, _metrics, captureInfo) => writer.addCanvas(canvas, captureInfo),
       1.25,
-      { suppressPositionedFromFirstFrame: true },
+      {
+        suppressPositionedFromFirstFrame: true,
+        screenshotFormat: "jpeg",
+        screenshotQuality: 96,
+        // Flush completed sections into the PDF throughout capture instead of
+        // retaining one page-sized bitmap until the final screenshot.
+        maxPartHeight: 6_000,
+      },
     );
     const { fileCount, totalPages } = await writer.finish();
     showProgress("완료", 100);
     showMessage(`${capture.wasStopped ? "요청한 위치까지" : "전체 영역을"} 고화질 A4 PDF ${fileCount}개·총 ${totalPages}페이지로 저장했습니다. 반복 UI와 스크롤바를 제거하고 내용 사이에서 페이지를 나눴습니다.`, true);
     openFolderButton.hidden = false;
   } catch (error) {
-    if (tab?.id) await runInTab(tab.id, restoreCaptureTarget).catch(() => undefined);
+    if (tab?.id) await restoreCaptureFrames(tab.id);
     showMessage(error instanceof Error ? error.message : "A4 PDF를 만들지 못했습니다.");
   } finally {
     endCaptureControls();

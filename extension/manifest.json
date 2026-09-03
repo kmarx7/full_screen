@@ -1,11 +1,18 @@
 {
   "manifest_version": 3,
   "name": "FullSnap — 로그인 페이지 전체 캡처",
-  "version": "1.3.0",
+  "version": "1.3.20",
   "description": "현재 로그인된 탭의 내부 스크롤 영역까지 고화질 PNG 또는 여러 페이지 A4 PDF로 저장합니다.",
   "permissions": ["activeTab", "scripting", "downloads"],
+  "host_permissions": [
+    "https://*.kaggleusercontent.com/*",
+    "https://*.jupyter-proxy.kaggle.net/*"
+  ],
   "action": {
     "default_title": "FullSnap",
     "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
   }
 }
