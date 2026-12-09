@@ -721,6 +721,48 @@ function planCaptureBlits({ visibleStart, visibleEnd, scale, sourceScale, maxPar
   return blits;
 }
 
+// Pixel height of one A4 page's content area (194 × 281mm inside 8mm margins).
+function a4PagePixelHeight(outputWidth) {
+  return Math.max(1, Math.floor(outputWidth * 281 / 194));
+}
+
+// Find the lowest row of an RGBA strip where a page can end without cutting
+// through text or a picture. Returns `height` (a full page) when there is none.
+function findPageBreak(pixels, width, height) {
+  const tolerance = 12; // JPEG screenshots are never perfectly flat.
+  const minBlankRows = 8;
+  // Rows that repeat vertically are safe around borders and coloured columns,
+  // but large letters have vertical strokes too, so ask for a taller gap.
+  const minRepeatedRows = 24;
+  const stride = width * 4;
+
+  const matches = (y, referenceAt) => {
+    const rowStart = y * stride;
+    for (let x = 0; x < stride; x += 4) {
+      const reference = referenceAt(rowStart, x);
+      for (let channel = 0; channel < 3; channel += 1) {
+        if (Math.abs(pixels[rowStart + x + channel] - pixels[reference + channel]) > tolerance) return false;
+      }
+    }
+    return true;
+  };
+  const firstPixel = (rowStart) => rowStart;
+  const pixelAbove = (rowStart, x) => rowStart - stride + x;
+
+  let blankRows = 0;
+  let repeatedRows = 0;
+  for (let y = height - 1; y >= 0; y -= 1) {
+    blankRows = matches(y, firstPixel) ? blankRows + 1 : 0;
+    repeatedRows = y > 0 && matches(y, pixelAbove) ? repeatedRows + 1 : 0;
+    const gapRows = blankRows >= minBlankRows ? blankRows : (repeatedRows >= minRepeatedRows ? repeatedRows : 0);
+    if (gapRows > 0) {
+      const gapEnd = y + gapRows;
+      return gapEnd === height ? height : gapEnd - minBlankRows / 2;
+    }
+  }
+  return height;
+}
+
 async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options = {}) {
   const suppressPositionedFromFirstFrame = options.suppressPositionedFromFirstFrame === true;
   const screenshotFormat = options.screenshotFormat === "jpeg" ? "jpeg" : "png";
@@ -996,12 +1038,13 @@ function createA4PdfWriter(baseName) {
   const pageHeightMm = 297;
   const marginMm = 8;
   const contentWidthMm = pageWidthMm - marginMm * 2;
-  const contentHeightMm = pageHeightMm - marginMm * 2;
   let pdf = null;
   let pagesInFile = 0;
   let totalPages = 0;
   let fileCount = 0;
   let imageSequence = 0;
+  // Rows after the last page break, waiting for the next part to complete the page.
+  let carried = null;
 
   function ensurePdf() {
     if (!pdf) pdf = new JsPdf({ orientation: "portrait", unit: "mm", format: "a4", compress: true });
@@ -1020,9 +1063,44 @@ function createA4PdfWriter(baseName) {
     await delay(0);
   }
 
-  async function addCanvas(canvas, capture) {
-    const pagePixelHeight = Math.max(1, Math.floor(capture.outputWidth * contentHeightMm / contentWidthMm));
-    const renderedImageHeightMm = canvas.height / capture.outputWidth * contentWidthMm;
+  function copyRows(sources, width, height) {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+    let top = 0;
+    for (const { source, from } of sources) {
+      context.drawImage(source, 0, top - from);
+      top += source.height - from;
+    }
+    return canvas;
+  }
+
+  function release(canvas) {
+    canvas.width = 1;
+    canvas.height = 1;
+  }
+
+  // End offsets of the pages that fit in the canvas. Only the bottom quarter of
+  // each page is searched, so moving a break never leaves a mostly empty page.
+  function planPageEnds(canvas, isLast) {
+    const pageHeight = a4PagePixelHeight(canvas.width);
+    const searchHeight = Math.floor(pageHeight / 4);
+    const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+    const ends = [];
+    let start = 0;
+    while (canvas.height - start > pageHeight) {
+      const searchTop = start + pageHeight - searchHeight;
+      const { data } = context.getImageData(0, searchTop, canvas.width, searchHeight);
+      start = searchTop + findPageBreak(data, canvas.width, searchHeight);
+      ends.push(start);
+    }
+    if (isLast) ends.push(canvas.height);
+    return ends;
+  }
+
+  async function writePages(canvas, pageEnds) {
+    const mmPerPixel = contentWidthMm / canvas.width;
     const imageAlias = `fullsnap-${imageSequence}`;
     imageSequence += 1;
     showProgress("A4 PDF 이미지 압축 중", 95);
@@ -1031,37 +1109,62 @@ function createA4PdfWriter(baseName) {
     const imageBytes = new Uint8Array(await imageBlob.arrayBuffer());
     let startY = 0;
 
-    while (startY < canvas.height) {
+    for (const endY of pageEnds) {
       if (pagesInFile >= maxPagesPerFile) await saveCurrentFile();
       showProgress(`A4 PDF ${totalPages + 1}페이지 생성 중`, 95);
       await delay(30);
       const activePdf = ensurePdf();
       if (pagesInFile > 0) activePdf.addPage("a4", "portrait");
-      const offsetMm = startY / capture.outputWidth * contentWidthMm;
       activePdf.addImage(
         imageBytes,
         "JPEG",
         marginMm,
-        marginMm - offsetMm,
+        marginMm - startY * mmPerPixel,
         contentWidthMm,
-        renderedImageHeightMm,
+        canvas.height * mmPerPixel,
         imageAlias,
         "FAST",
       );
+      const contentBottomMm = marginMm + (endY - startY) * mmPerPixel;
       activePdf.setFillColor(255, 255, 255);
       activePdf.rect(0, 0, pageWidthMm, marginMm, "F");
-      activePdf.rect(0, pageHeightMm - marginMm, pageWidthMm, marginMm, "F");
+      // Overshoot the paper edge: viewers round it up and would show a sliver.
+      activePdf.rect(0, contentBottomMm, pageWidthMm, pageHeightMm - contentBottomMm + 2, "F");
       activePdf.rect(0, 0, marginMm, pageHeightMm, "F");
       activePdf.rect(pageWidthMm - marginMm, 0, marginMm, pageHeightMm, "F");
       pagesInFile += 1;
       totalPages += 1;
-      startY += pagePixelHeight;
+      startY = endY;
     }
-    canvas.width = 1;
-    canvas.height = 1;
+  }
+
+  async function addCanvas(part) {
+    let canvas = part;
+    if (carried) {
+      canvas = copyRows([{ source: carried, from: 0 }, { source: part, from: 0 }], part.width, carried.height + part.height);
+      release(carried);
+      release(part);
+      carried = null;
+    }
+    const pageEnds = planPageEnds(canvas, false);
+    const writtenHeight = pageEnds.at(-1) ?? 0;
+    carried = copyRows([{ source: canvas, from: writtenHeight }], canvas.width, canvas.height - writtenHeight);
+    if (writtenHeight > 0) {
+      const pages = copyRows([{ source: canvas, from: 0 }], canvas.width, writtenHeight);
+      release(canvas);
+      await writePages(pages, pageEnds);
+      release(pages);
+    } else {
+      release(canvas);
+    }
   }
 
   async function finish() {
+    if (carried) {
+      await writePages(carried, planPageEnds(carried, true));
+      release(carried);
+      carried = null;
+    }
     await saveCurrentFile();
     return { fileCount, totalPages };
   }
@@ -1078,7 +1181,7 @@ async function captureA4Pdf() {
     const writer = createA4PdfWriter(safeFilename(tab.title || "fullsnap"));
     const capture = await capturePageCanvases(
       tab,
-      async (canvas, _index, _metrics, captureInfo) => writer.addCanvas(canvas, captureInfo),
+      async (canvas) => writer.addCanvas(canvas),
       1.25,
       {
         suppressPositionedFromFirstFrame: true,
