@@ -433,7 +433,10 @@ async function captureVisibleTabWithRetry(tab, format = "png", quality = 100, on
   throw lastError;
 }
 
-function suppressRepeatedPositionedElements() {
+// Sticky content (product photos, table headers) has its own place in the page,
+// so release it there instead of hiding it. Fixed UI, and sticky bars pinned to
+// the bottom such as chat inputs, only float over the page and are hidden.
+function suppressRepeatedPositionedElements(hidePinned = true) {
   const target = document.querySelector("[data-fullsnap-capture-target]");
   if (!target) return 0;
 
@@ -456,11 +459,21 @@ function suppressRepeatedPositionedElements() {
     const overlaySized = rect.height <= innerHeight * 0.5 || rect.width <= innerWidth * 0.5;
     if (!visible || rect.width <= 0 || rect.height <= 0 || !overlaySized) continue;
 
+    const pinnedToBottom = style.bottom !== "auto" && style.top === "auto";
+    const release = style.position === "sticky" && target.contains(element) && !pinnedToBottom;
+    if (!release && !hidePinned) continue;
+
     const inlineStyle = element.getAttribute("style");
     if (inlineStyle === null) element.setAttribute(missingStyle, "true");
     else element.setAttribute(originalStyle, inlineStyle);
     element.setAttribute(marker, "true");
-    element.style.setProperty("visibility", "hidden", "important");
+    if (release) {
+      // Relative keeps the same layout box and still anchors absolute children.
+      element.style.setProperty("position", "relative", "important");
+      element.style.setProperty("inset", "auto", "important");
+    } else {
+      element.style.setProperty("visibility", "hidden", "important");
+    }
     suppressedCount += 1;
   }
 
@@ -793,16 +806,15 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
 
     suppressedScrollbarCount += await runInTab(tab.id, suppressCustomScrollbars, [], activeCaptureFrameId);
     suppressedPositionedCount += await runInTab(tab.id, suppressStationaryInteractiveOverlays, [actualTop], activeCaptureFrameId);
-    if (index > 0 || suppressPositionedFromFirstFrame) {
-      suppressedPositionedCount += await runInTab(tab.id, suppressRepeatedPositionedElements, [], activeCaptureFrameId);
-      if (activeCaptureFrameId !== 0) {
-        suppressedPositionedCount += await runInTab(tab.id, suppressTopFrameOverlays, [{
-          left: metrics.left,
-          top: metrics.top,
-          width: metrics.width,
-          height: metrics.visibleHeight,
-        }], 0);
-      }
+    const hidePinned = index > 0 || suppressPositionedFromFirstFrame;
+    suppressedPositionedCount += await runInTab(tab.id, suppressRepeatedPositionedElements, [hidePinned], activeCaptureFrameId);
+    if (hidePinned && activeCaptureFrameId !== 0) {
+      suppressedPositionedCount += await runInTab(tab.id, suppressTopFrameOverlays, [{
+        left: metrics.left,
+        top: metrics.top,
+        width: metrics.width,
+        height: metrics.visibleHeight,
+      }], 0);
     }
     await delay(180);
     showProgress(`화면 ${index + 1} · 캡처 중`, startingPercent);
@@ -960,7 +972,7 @@ async function capturePng() {
     const { wasDownscaled, wasStopped, suppressedPositionedCount, suppressedScrollbarCount } = capture;
     showProgress("완료", 100);
     const resolutionNote = wasDownscaled ? " 브라우저 메모리 한도에 맞춰 해상도를 자동 조정했습니다." : "";
-    const fixedElementNote = suppressedPositionedCount > 0 ? ` 반복되는 고정 요소 ${suppressedPositionedCount}개를 제거했습니다.` : "";
+    const fixedElementNote = suppressedPositionedCount > 0 ? ` 고정 요소 ${suppressedPositionedCount}개가 반복되지 않게 정리했습니다.` : "";
     const scrollbarNote = suppressedScrollbarCount > 0 ? ` 스크롤바 ${suppressedScrollbarCount}개를 제거했습니다.` : "";
     const resultMessage = wasStopped
       ? `요청한 위치까지 PNG ${savedPartCount}개로 저장했습니다.`
