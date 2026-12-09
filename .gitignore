@@ -7,3 +7,6 @@ coverage
 *.log
 *.tsbuildinfo
 .fullsnap
+.vercel
+.env*
+.DS_Store

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FullSnap</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header>
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M7 3H5a2 2 0 0 0-2 2v2m14-4h2a2 2 0 0 1 2 2v2M7 21H5a2 2 0 0 1-2-2v-2m14 4h2a2 2 0 0 0 2-2v-2M8 12h8" /></svg>
+        </span>
+        <div><strong>FullSnap</strong><span id="extensionVersion">현재 탭 전체 캡처</span></div>
+      </header>
+
+      <section class="page-info">
+        <span class="status-dot"></span>
+        <div><p id="pageTitle">현재 페이지를 확인하고 있어요</p><small id="pageHost">잠시만 기다려 주세요.</small></div>
+      </section>
+
+      <section class="mode-card">
+        <div class="mode-copy">
+          <span class="mode-icon">
+            <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM8 9h8M8 13h5" /></svg>
+          </span>
+          <div><strong>내부 스크롤 자동 감지</strong><span>Meta AI·ChatGPT·Notion에 적합</span></div>
+        </div>
+        <span class="auto-badge">AUTO</span>
+      </section>
+
+      <div class="actions">
+        <button id="pngButton" class="primary">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14" /></svg>
+          고화질 PNG 저장
+        </button>
+        <button id="a4Button" class="a4-button">
+          <svg viewBox="0 0 24 24"><path d="M6 2h9l4 4v16H6zM14 2v5h5M9 13h6M9 17h4" /></svg>
+          고화질 A4 PDF 저장
+        </button>
+        <button id="pdfButton" class="secondary">
+          <svg viewBox="0 0 24 24"><path d="M6 2h9l4 4v16H6zM14 2v5h5M9 13h6M9 17h4" /></svg>
+          페이지 인쇄 (실험적)
+        </button>
+      </div>
+
+      <section id="progress" class="progress" hidden aria-live="polite">
+        <div class="progress-head"><span id="progressText">캡처 준비 중</span><strong id="progressPercent">0%</strong></div>
+        <div class="track"><span id="progressBar"></span></div>
+        <small>캡처 중에는 현재 탭을 전환하지 마세요.</small>
+        <button id="stopButton" class="stop-button" type="button" hidden disabled>
+          <svg viewBox="0 0 24 24"><path d="M7 7h10v10H7z" /></svg>
+          <span id="stopButtonText">여기까지 저장</span>
+        </button>
+      </section>
+
+      <p id="message" class="message" hidden role="alert"></p>
+      <button id="openFolderButton" class="folder-button" type="button">
+        <svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v10H3z" /></svg>
+        저장 폴더 열기
+      </button>
+
+      <footer>
+        <svg viewBox="0 0 24 24"><path d="M12 22s8-3 8-10V5l-8-3-8 3v7c0 7 8 10 8 10zM9 12l2 2 4-4" /></svg>
+        로그인 정보와 페이지 내용은 서버로 전송하지 않습니다.
+      </footer>
+    </main>
+    <script src="vendor/jspdf.umd.min.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>
