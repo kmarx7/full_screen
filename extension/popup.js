@@ -11,7 +11,6 @@ const stopButtonText = document.querySelector("#stopButtonText");
 const openFolderButton = document.querySelector("#openFolderButton");
 
 let stopRequested = false;
-let lastDownloadId = null;
 let activeCaptureFrameId = 0;
 let lastVisibleCaptureStartedAt = 0;
 
@@ -676,6 +675,19 @@ async function downloadBlob(blob, filename) {
   return downloadId;
 }
 
+// Ask Chrome rather than remember the file here: the popup loses its memory
+// every time it closes.
+async function findLatestCapture() {
+  const items = await chrome.downloads.search({ state: "complete", orderBy: ["-startTime"], limit: 0 });
+  return items.find((item) => item.byExtensionId === chrome.runtime.id && item.exists);
+}
+
+async function openCaptureFolder() {
+  const capture = await findLatestCapture();
+  if (capture) chrome.downloads.show(capture.id);
+  else showMessage("저장된 캡처를 찾지 못했습니다. 먼저 캡처하거나, 다운로드 폴더 안의 FullSnap 폴더를 확인해 주세요.");
+}
+
 function beginCaptureControls() {
   stopRequested = false;
   stopButton.hidden = false;
@@ -1001,7 +1013,7 @@ async function capturePng() {
       async (canvas, index, metrics) => {
         showProgress(`PNG ${index + 1}번 조각 압축·저장 중`, 96);
         const partNumber = String(index + 1).padStart(3, "0");
-        lastDownloadId = await downloadCanvas(canvas, `FullSnap/${safeFilename(metrics.title)}-part-${partNumber}.png`);
+        await downloadCanvas(canvas, `FullSnap/${safeFilename(metrics.title)}-part-${partNumber}.png`);
         savedPartCount += 1;
       },
       1,
@@ -1057,7 +1069,7 @@ function createA4PdfWriter(baseName) {
     showProgress(`A4 PDF ${fileCount}번 파일 저장 중`, 96);
     await delay(30);
     const partNumber = String(fileCount).padStart(3, "0");
-    lastDownloadId = await downloadBlob(pdf.output("blob"), `FullSnap/${baseName}-A4-part-${partNumber}.pdf`);
+    await downloadBlob(pdf.output("blob"), `FullSnap/${baseName}-A4-part-${partNumber}.pdf`);
     pdf = null;
     pagesInFile = 0;
     await delay(0);
@@ -1260,7 +1272,9 @@ stopButton.addEventListener("click", () => {
   showProgress("현재 위치까지 저장 준비 중", Number.parseInt(progressPercent.textContent, 10) || 3);
 });
 openFolderButton.addEventListener("click", () => {
-  if (typeof lastDownloadId === "number") chrome.downloads.show(lastDownloadId);
-  else chrome.downloads.showDefaultFolder();
+  openCaptureFolder().catch((error) => showMessage(error instanceof Error ? error.message : "저장 폴더를 열지 못했습니다."));
 });
 initialize();
+// Chrome refreshes each file's `exists` flag only after a search, so ask once
+// now and deleted files are already known when the folder button is clicked.
+findLatestCapture().catch(() => {});
