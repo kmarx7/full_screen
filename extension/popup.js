@@ -108,7 +108,7 @@ async function waitForCaptureLayout() {
 
 function analyzeScrollableArea() {
   const root = document.scrollingElement || document.documentElement;
-  const candidates = Array.from(document.querySelectorAll("body *")).filter((element) => {
+  const candidates = Array.from(document.querySelectorAll("body, body *")).filter((element) => {
     if (!(element instanceof HTMLElement)) return false;
     const rect = element.getBoundingClientRect();
     if (element.scrollHeight <= element.clientHeight + 80 || rect.width <= 240 || rect.height <= 180) return false;
@@ -116,9 +116,9 @@ function analyzeScrollableArea() {
     const originalTop = element.scrollTop;
     const maxTop = element.scrollHeight - element.clientHeight;
     const probeTop = originalTop < maxTop ? Math.min(maxTop, originalTop + 1) : Math.max(0, originalTop - 1);
-    element.scrollTop = probeTop;
+    element.scrollTo({ top: probeTop, behavior: "instant" });
     const canScroll = Math.abs(element.scrollTop - originalTop) > 0;
-    element.scrollTop = originalTop;
+    element.scrollTo({ top: originalTop, behavior: "instant" });
     return canScroll;
   });
   const score = (element) => {
@@ -138,7 +138,7 @@ function analyzeScrollableArea() {
   const rootScrollable = root.scrollHeight > innerHeight + 80;
   const rootScore = Math.max(0, root.scrollHeight - innerHeight) * innerWidth * innerHeight;
   const target = nested && (!rootScrollable || score(nested) > rootScore * 0.6) ? nested : root;
-  const isRoot = target === root || target === document.documentElement || target === document.body;
+  const isRoot = target === root;
   const rect = isRoot ? { width: innerWidth, height: innerHeight } : target.getBoundingClientRect();
   const visibleHeight = isRoot ? innerHeight : Math.min(rect.height, innerHeight - Math.max(0, rect.top));
   const totalHeight = isRoot ? root.scrollHeight : target.scrollHeight;
@@ -258,8 +258,15 @@ function prepareScrollableArea(outerFrameRect = null) {
   }
   document.querySelectorAll(`[${marker}]`).forEach((element) => element.removeAttribute(marker));
 
+  // Recover expanded response cards if an earlier popup closed before cleanup.
+  for (const element of document.querySelectorAll("[data-fullsnap-expanded-card]")) {
+    const saved = JSON.parse(element.getAttribute("data-fullsnap-expanded-card"));
+    element.removeAttribute("data-fullsnap-expanded-card");
+    element.scrollTo({ top: saved.top, left: saved.left, behavior: "instant" });
+  }
+
   const root = document.scrollingElement || document.documentElement;
-  const candidates = Array.from(document.querySelectorAll("body *")).filter((element) => {
+  const candidates = Array.from(document.querySelectorAll("body, body *")).filter((element) => {
     if (!(element instanceof HTMLElement)) return false;
     const rect = element.getBoundingClientRect();
     if (element.scrollHeight <= element.clientHeight + 80 || rect.width <= 240 || rect.height <= 180) return false;
@@ -267,9 +274,9 @@ function prepareScrollableArea(outerFrameRect = null) {
     const originalTop = element.scrollTop;
     const maxTop = element.scrollHeight - element.clientHeight;
     const probeTop = originalTop < maxTop ? Math.min(maxTop, originalTop + 1) : Math.max(0, originalTop - 1);
-    element.scrollTop = probeTop;
+    element.scrollTo({ top: probeTop, behavior: "instant" });
     const canScroll = Math.abs(element.scrollTop - originalTop) > 0;
-    element.scrollTop = originalTop;
+    element.scrollTo({ top: originalTop, behavior: "instant" });
     return canScroll;
   });
 
@@ -291,14 +298,37 @@ function prepareScrollableArea(outerFrameRect = null) {
   const rootScore = Math.max(0, root.scrollHeight - innerHeight) * innerWidth * innerHeight;
   const target = nested && (!rootScrollable || score(nested) > rootScore * 0.6) ? nested : root;
 
+  // Google Forms renders all text responses, but clips each list at 400px.
+  // Expand these in-flow lists before measuring the document. Keep this scoped
+  // to Forms analytics: arbitrary app panels may virtualize or load on scroll.
+  if (location.hostname === "docs.google.com" && /^\/forms\/.*\/viewanalytics\/?$/.test(location.pathname)) {
+    const cards = Array.from(target.querySelectorAll("div")).filter((element) => {
+      const style = getComputedStyle(element);
+      return /^(auto|scroll)$/.test(style.overflowY)
+        && (style.position === "static" || style.position === "relative")
+        && element.clientWidth > 240 && element.clientHeight > 60
+        && element.scrollHeight > element.clientHeight + 1;
+    });
+    for (const element of cards) {
+      element.setAttribute("data-fullsnap-expanded-card", JSON.stringify({
+        top: element.scrollTop, left: element.scrollLeft,
+      }));
+    }
+  }
+
   document.querySelector("#fullsnap-capture-style")?.remove();
   const captureStyle = document.createElement("style");
   captureStyle.id = "fullsnap-capture-style";
   captureStyle.textContent = `
+    [data-fullsnap-expanded-card] {
+      height: auto !important;
+      max-height: none !important;
+      overflow: visible !important;
+    }
     html, body, [data-fullsnap-capture-target], [data-fullsnap-capture-target] * {
       scrollbar-width: none !important;
     }
-    html, body, [data-fullsnap-capture-target] {
+    [data-fullsnap-capture-target] {
       overflow-x: hidden !important;
     }
     html::-webkit-scrollbar,
@@ -313,8 +343,10 @@ function prepareScrollableArea(outerFrameRect = null) {
   (document.head || document.documentElement).appendChild(captureStyle);
 
   target.setAttribute(marker, "true");
-  const isRoot = target === root || target === document.documentElement || target === document.body;
-  if (isRoot) window.scrollTo(0, 0); else target.scrollTop = 0;
+  // A fixed-height body can scroll independently of document.scrollingElement.
+  const isRoot = target === root;
+  if (isRoot) window.scrollTo({ top: 0, behavior: "instant" });
+  else target.scrollTo({ top: 0, behavior: "instant" });
   const rect = isRoot ? { left: 0, top: 0, width: innerWidth, height: innerHeight } : target.getBoundingClientRect();
   const frameLeft = outerFrameRect?.left ?? 0;
   const frameTop = outerFrameRect?.top ?? 0;
@@ -341,7 +373,7 @@ async function scrollCaptureTarget(top) {
   const target = document.querySelector("[data-fullsnap-capture-target]");
   if (!target) throw new Error("캡처 영역을 찾을 수 없습니다.");
   const root = document.scrollingElement || document.documentElement;
-  const isRoot = target === root || target === document.documentElement || target === document.body;
+  const isRoot = target === root;
   if (isRoot) window.scrollTo({ top, behavior: "instant" }); else target.scrollTo({ top, behavior: "instant" });
   // A nested requestAnimationFrame can be throttled indefinitely on some
   // image-heavy modals while the extension popup owns focus.
@@ -556,8 +588,8 @@ function restoreCaptureTarget() {
   const target = document.querySelector("[data-fullsnap-capture-target]");
   if (target) {
     const root = document.scrollingElement || document.documentElement;
-    if (target === root || target === document.documentElement || target === document.body) window.scrollTo(0, 0);
-    else target.scrollTop = 0;
+    if (target === root) window.scrollTo({ top: 0, behavior: "instant" });
+    else target.scrollTo({ top: 0, behavior: "instant" });
     target.removeAttribute("data-fullsnap-capture-target");
   }
 
@@ -574,6 +606,11 @@ function restoreCaptureTarget() {
     element.removeAttribute("data-fullsnap-probe-scroll");
   }
   document.querySelector("#fullsnap-capture-style")?.remove();
+  for (const element of document.querySelectorAll("[data-fullsnap-expanded-card]")) {
+    const saved = JSON.parse(element.getAttribute("data-fullsnap-expanded-card"));
+    element.removeAttribute("data-fullsnap-expanded-card");
+    element.scrollTo({ top: saved.top, left: saved.left, behavior: "instant" });
+  }
 }
 
 async function restoreCaptureFrames(tabId) {
