@@ -623,6 +623,70 @@ function restoreCaptureTarget() {
     element.removeAttribute("data-fullsnap-expanded-card");
     element.scrollTo({ top: saved.top, left: saved.left, behavior: "instant" });
   }
+  // Same as restoreUserHiddenElements(): injected functions cannot call each other.
+  for (const element of document.querySelectorAll("[data-fullsnap-user-hidden]")) {
+    element.getAttribute("style"); // flush Chrome's lazy inline-style write first
+    if (element.hasAttribute("data-fullsnap-user-original-style-missing")) element.removeAttribute("style");
+    else element.setAttribute("style", element.getAttribute("data-fullsnap-user-original-style") ?? "");
+    element.removeAttribute("data-fullsnap-user-hidden");
+    element.removeAttribute("data-fullsnap-user-original-style");
+    element.removeAttribute("data-fullsnap-user-original-style-missing");
+  }
+}
+
+function hiddenElementsKey(hostname) {
+  return `hidden:${hostname}`;
+}
+
+async function loadHiddenSelectors(hostname) {
+  const key = hiddenElementsKey(hostname);
+  const stored = (await chrome.storage.local.get(key))[key];
+  return Array.isArray(stored) ? stored.filter((entry) => typeof entry === "string") : [];
+}
+
+// Elements the user removed with the picker (picker.js), applied in the top
+// frame before a capture. Uses the same markers as the picker.
+function applyUserHiddenElements(selectors) {
+  let hidden = 0;
+  for (const selector of selectors) {
+    let elements;
+    try {
+      elements = document.querySelectorAll(selector);
+    } catch {
+      continue;
+    }
+    for (const element of elements) {
+      if (!(element instanceof HTMLElement)) continue;
+      if (!element.hasAttribute("data-fullsnap-user-hidden")) {
+        if (element.hasAttribute("style")) element.setAttribute("data-fullsnap-user-original-style", element.getAttribute("style"));
+        else element.setAttribute("data-fullsnap-user-original-style-missing", "");
+        element.setAttribute("data-fullsnap-user-hidden", "");
+        element.style.setProperty("display", "none", "important");
+      }
+      hidden += 1;
+    }
+  }
+  return hidden;
+}
+
+function restoreUserHiddenElements() {
+  let restored = 0;
+  for (const element of document.querySelectorAll("[data-fullsnap-user-hidden]")) {
+    element.getAttribute("style"); // flush Chrome's lazy inline-style write first
+    if (element.hasAttribute("data-fullsnap-user-original-style-missing")) element.removeAttribute("style");
+    else element.setAttribute("style", element.getAttribute("data-fullsnap-user-original-style") ?? "");
+    element.removeAttribute("data-fullsnap-user-hidden");
+    element.removeAttribute("data-fullsnap-user-original-style");
+    element.removeAttribute("data-fullsnap-user-original-style-missing");
+    restored += 1;
+  }
+  return restored;
+}
+
+async function applySavedHiddenElements(tab) {
+  const selectors = await loadHiddenSelectors(new URL(tab.url).hostname);
+  if (selectors.length === 0) return 0;
+  return runInTab(tab.id, applyUserHiddenElements, [selectors], 0);
 }
 
 async function restoreCaptureFrames(tabId) {
@@ -782,6 +846,8 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
   const requestedPartHeight = Number.isFinite(options.maxPartHeight) ? options.maxPartHeight : 28_000;
   beginCaptureControls();
   showProgress("스크롤 영역 분석 중", 3);
+  // Only sites with remembered elements get anything injected here.
+  await applySavedHiddenElements(tab).catch(() => 0);
   const context = await resolveCaptureContext(tab.id);
   activeCaptureFrameId = context.frameId;
   const metrics = context.metrics;
