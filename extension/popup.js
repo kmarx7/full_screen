@@ -9,9 +9,15 @@ const message = document.querySelector("#message");
 const stopButton = document.querySelector("#stopButton");
 const stopButtonText = document.querySelector("#stopButtonText");
 const openFolderButton = document.querySelector("#openFolderButton");
+const hideElementsButton = document.querySelector("#hideElementsButton");
+const hiddenSummary = document.querySelector("#hiddenSummary");
+const hiddenCount = document.querySelector("#hiddenCount");
+const resetHiddenButton = document.querySelector("#resetHiddenButton");
 
 let stopRequested = false;
 let activeCaptureFrameId = 0;
+// Set when this capture hid remembered elements, so only then a restore is injected.
+let userHiddenApplied = false;
 let lastVisibleCaptureStartedAt = 0;
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -37,6 +43,7 @@ async function initialize() {
     const tab = await currentTab();
     document.querySelector("#pageTitle").textContent = tab.title || "제목 없는 페이지";
     document.querySelector("#pageHost").textContent = new URL(tab.url).hostname;
+    await renderHiddenSummary(new URL(tab.url).hostname).catch(() => undefined);
   } catch (error) {
     showMessage(error.message);
     setBusy(true);
@@ -47,6 +54,7 @@ function setBusy(busy) {
   pngButton.disabled = busy;
   a4Button.disabled = busy;
   pdfButton.disabled = busy;
+  hideElementsButton.disabled = busy;
 }
 
 function showProgress(label, percent) {
@@ -625,10 +633,110 @@ function restoreCaptureTarget() {
   }
 }
 
+function hiddenElementsKey(hostname) {
+  return `hidden:${hostname}`;
+}
+
+async function loadHiddenSelectors(hostname) {
+  const key = hiddenElementsKey(hostname);
+  const stored = (await chrome.storage.local.get(key))[key];
+  return Array.isArray(stored) ? stored.filter((entry) => typeof entry === "string") : [];
+}
+
+// Elements the user removed with the picker (picker.js), applied in the top
+// frame before a capture. Uses the same markers as the picker.
+function applyUserHiddenElements(selectors) {
+  // A picker left open (or its closing bar) would otherwise be captured.
+  window.dispatchEvent(new Event("fullsnap-stop-picker"));
+  let hidden = 0;
+  for (const selector of selectors) {
+    let elements;
+    try {
+      elements = document.querySelectorAll(selector);
+    } catch {
+      continue;
+    }
+    // Each selector matched exactly one element when it was picked. More than
+    // one now means a different page on the same site: leave them visible.
+    if (elements.length !== 1) continue;
+    for (const element of elements) {
+      if (!(element instanceof HTMLElement)) continue;
+      if (!element.hasAttribute("data-fullsnap-user-hidden")) {
+        if (element.hasAttribute("style")) element.setAttribute("data-fullsnap-user-original-style", element.getAttribute("style"));
+        else element.setAttribute("data-fullsnap-user-original-style-missing", "");
+        element.setAttribute("data-fullsnap-user-hidden", "");
+        element.style.setProperty("display", "none", "important");
+      }
+      hidden += 1;
+    }
+  }
+  return hidden;
+}
+
+function restoreUserHiddenElements() {
+  let restored = 0;
+  for (const element of document.querySelectorAll("[data-fullsnap-user-hidden]")) {
+    element.getAttribute("style"); // flush Chrome's lazy inline-style write first
+    if (element.hasAttribute("data-fullsnap-user-original-style-missing")) element.removeAttribute("style");
+    else element.setAttribute("style", element.getAttribute("data-fullsnap-user-original-style") ?? "");
+    element.removeAttribute("data-fullsnap-user-hidden");
+    element.removeAttribute("data-fullsnap-user-original-style");
+    element.removeAttribute("data-fullsnap-user-original-style-missing");
+    restored += 1;
+  }
+  return restored;
+}
+
+// Empty for sites with nothing remembered, so their messages stay as before.
+function userHiddenNote(count) {
+  return count > 0 ? ` 지정한 요소 ${count}개를 빼고 저장했습니다.` : "";
+}
+
+async function applySavedHiddenElements(tab) {
+  const selectors = await loadHiddenSelectors(new URL(tab.url).hostname);
+  if (selectors.length === 0) return 0;
+  userHiddenApplied = true;
+  return runInTab(tab.id, applyUserHiddenElements, [selectors], 0);
+}
+
+async function renderHiddenSummary(hostname) {
+  const count = (await loadHiddenSelectors(hostname)).length;
+  hiddenSummary.hidden = count === 0;
+  hiddenCount.textContent = count > 0 ? `이 사이트에서 ${count}개 숨김` : "";
+}
+
+async function resetHiddenElements(tab) {
+  await chrome.storage.local.remove(hiddenElementsKey(new URL(tab.url).hostname));
+  await runInTab(tab.id, restoreUserHiddenElements, [], 0).catch(() => 0);
+  hiddenSummary.hidden = true;
+}
+
+function closePopup() {
+  window.close();
+}
+
+// The popup closes as soon as the page is clicked, so picking happens in the
+// page (picker.js) and the user reopens the popup to capture.
+async function startElementPicker() {
+  try {
+    const tab = await currentTab();
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["picker.js"] });
+    closePopup();
+  } catch {
+    showMessage("이 페이지에서는 요소를 지울 수 없습니다.");
+  }
+}
+
 async function restoreCaptureFrames(tabId) {
   const restoreJobs = [runInTab(tabId, restoreCaptureTarget, [], activeCaptureFrameId)];
   if (activeCaptureFrameId !== 0) {
     restoreJobs.push(runInTab(tabId, restoreCaptureTarget, [], 0));
+  }
+  // Kept out of restoreCaptureTarget(): that also runs before a capture, and
+  // would bring back what was just hidden for it.
+  if (userHiddenApplied) {
+    restoreJobs.push(runInTab(tabId, restoreUserHiddenElements, [], 0));
+    userHiddenApplied = false;
   }
   // The restore is capped so a slow page cannot hold up an already-finished file.
   // When the cap wins, the page keeps this run's artifacts; the next run clears
@@ -782,6 +890,8 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
   const requestedPartHeight = Number.isFinite(options.maxPartHeight) ? options.maxPartHeight : 28_000;
   beginCaptureControls();
   showProgress("스크롤 영역 분석 중", 3);
+  // Only sites with remembered elements get anything injected here.
+  const userHiddenCount = await applySavedHiddenElements(tab).catch(() => 0);
   const context = await resolveCaptureContext(tab.id);
   activeCaptureFrameId = context.frameId;
   const metrics = context.metrics;
@@ -998,7 +1108,7 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
       canvases[lastIndex] = cropped;
     }
   }
-  return { canvases, metrics, outputWidth, outputHeight, scale, wasDownscaled, wasStopped, partCount, suppressedPositionedCount, suppressedScrollbarCount };
+  return { canvases, metrics, outputWidth, outputHeight, scale, wasDownscaled, wasStopped, partCount, suppressedPositionedCount, suppressedScrollbarCount, userHiddenCount };
 }
 
 async function capturePng() {
@@ -1031,7 +1141,7 @@ async function capturePng() {
     const resultMessage = wasStopped
       ? `요청한 위치까지 PNG ${savedPartCount}개로 저장했습니다.`
       : (savedPartCount > 1 ? `페이지가 길어 PNG ${savedPartCount}개로 나누어 저장했습니다.` : "전체 영역을 고화질 PNG로 저장했습니다.");
-    showMessage(resultMessage + fixedElementNote + scrollbarNote + resolutionNote, true);
+    showMessage(resultMessage + fixedElementNote + scrollbarNote + resolutionNote + userHiddenNote(capture.userHiddenCount), true);
   } catch (error) {
     if (tab?.id) await restoreCaptureFrames(tab.id);
     showMessage(error instanceof Error ? error.message : "캡처 중 오류가 발생했습니다.");
@@ -1206,7 +1316,7 @@ async function captureA4Pdf() {
     );
     const { fileCount, totalPages } = await writer.finish();
     showProgress("완료", 100);
-    showMessage(`${capture.wasStopped ? "요청한 위치까지" : "전체 영역을"} 고화질 A4 PDF ${fileCount}개·총 ${totalPages}페이지로 저장했습니다. 반복 UI와 스크롤바를 제거하고 내용 사이에서 페이지를 나눴습니다.`, true);
+    showMessage(`${capture.wasStopped ? "요청한 위치까지" : "전체 영역을"} 고화질 A4 PDF ${fileCount}개·총 ${totalPages}페이지로 저장했습니다. 반복 UI와 스크롤바를 제거하고 내용 사이에서 페이지를 나눴습니다.${userHiddenNote(capture.userHiddenCount)}`, true);
     openFolderButton.hidden = false;
   } catch (error) {
     if (tab?.id) await restoreCaptureFrames(tab.id);
@@ -1270,6 +1380,10 @@ stopButton.addEventListener("click", () => {
   stopButton.disabled = true;
   stopButtonText.textContent = "현재 위치까지 정리 중…";
   showProgress("현재 위치까지 저장 준비 중", Number.parseInt(progressPercent.textContent, 10) || 3);
+});
+hideElementsButton.addEventListener("click", startElementPicker);
+resetHiddenButton.addEventListener("click", () => {
+  currentTab().then(resetHiddenElements).catch(() => showMessage("숨긴 요소를 초기화하지 못했습니다."));
 });
 openFolderButton.addEventListener("click", () => {
   openCaptureFolder().catch((error) => showMessage(error instanceof Error ? error.message : "저장 폴더를 열지 못했습니다."));

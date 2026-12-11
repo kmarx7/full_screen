@@ -20,7 +20,7 @@ beforeAll(async () => {
   page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   await page.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: fixture }));
 }, 60_000);
-afterAll(async () => { await browser?.close(); });
+afterAll(async () => { await browser?.close(); }, 30_000);
 
 async function load(url = "https://docs.google.com/forms/d/test/viewanalytics") {
   await page.goto(url);
