@@ -23,8 +23,15 @@ const fixture = `<!doctype html><style>body { margin: 0; padding-top: 120px; } d
   <div><div><span>Nested</span></div></div>
   <a id="link" href="#moved">Link</a>
   <div class="ad css-1x9z2k promo">Ad</div>
-  <script>window.pageClicks = 0; document.addEventListener("click", () => { window.pageClicks += 1; });</script>`;
+  <iframe id="chat" style="display: block; height: 60px; border: 0" srcdoc="<button style='width:100%;height:50px' onclick=&quot;parent.postMessage('hit', '*')&quot;>Chat</button>"></iframe>
+  <button id="close" style="display: block; height: 40px"><svg width="20" height="20"><path d="M0 0h20v20H0z"></path></svg></button>
+  <script>window.frameHits = 0; addEventListener("message", (e) => { if (e.data === "hit") window.frameHits += 1; }); window.pageClicks = 0; document.addEventListener("click", () => { window.pageClicks += 1; });</script>`;
 
+// While picking, a transparent layer covers the page, so click by position.
+const pick = async (selector) => {
+  const box = await page.locator(selector).boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+};
 const saved = () => page.evaluate(() => window.__store);
 const display = (selector) => page.evaluate((s) => getComputedStyle(document.querySelector(s)).display, selector);
 const hiddenCount = () => page.evaluate(() => document.querySelectorAll("[data-fullsnap-user-hidden]").length);
@@ -67,7 +74,7 @@ describe("element picker", () => {
 
   it("hides the clicked element and remembers it for the site", async () => {
     await page.evaluate(() => fullsnapStartPicker());
-    await page.click("#cookie-banner");
+    await pick("#cookie-banner");
     expect(await display("#cookie-banner")).toBe("none");
     expect(await saved()).toEqual({ [`hidden:${await page.evaluate(() => location.hostname)}`]: ["#cookie-banner"] });
   });
@@ -79,7 +86,7 @@ describe("element picker", () => {
 
   it("does not follow links or run page handlers while picking", async () => {
     await page.evaluate(() => fullsnapStartPicker());
-    await page.click("#link");
+    await pick("#link");
     expect(await page.evaluate(() => location.hash)).toBe("");
     expect(await page.evaluate(() => window.pageClicks)).toBe(0);
     expect(await display("#link")).toBe("none");
@@ -95,8 +102,8 @@ describe("element picker", () => {
 
   it("undo restores the last element and forgets it", async () => {
     await page.evaluate(() => fullsnapStartPicker());
-    await page.click("#cookie-banner");
-    await page.click("#link");
+    await pick("#cookie-banner");
+    await pick("#link");
     await page.evaluate(() => document.querySelector("#fullsnap-picker-bar").shadowRoot.querySelector("[data-action=undo]").click());
     expect(await display("#link")).toBe("block");
     expect(Object.values(await saved())).toEqual([["#cookie-banner"]]);
@@ -135,5 +142,37 @@ describe("element picker", () => {
     await page.keyboard.press("Escape");
     await page.evaluate(() => window.dispatchEvent(new Event("fullsnap-stop-picker")));
     expect(await page.evaluate(() => document.querySelectorAll("#fullsnap-picker-bar").length)).toBe(0);
+  });
+
+  it("picks an iframe as a whole and keeps the click out of it", async () => {
+    await page.evaluate(() => fullsnapStartPicker());
+    await page.waitForTimeout(200);
+    await pick("#chat");
+    expect(await display("#chat")).toBe("none");
+    expect(await page.evaluate(() => window.frameHits)).toBe(0);
+    expect(Object.values(await saved())).toEqual([["#chat"]]);
+  });
+
+  it("an icon inside a button hides the button", async () => {
+    await page.evaluate(() => fullsnapStartPicker());
+    const box = await page.locator("#close svg").boundingBox();
+    await page.mouse.click(box.x + 5, box.y + 5);
+    expect(await display("#close")).toBe("none");
+    expect(Object.values(await saved())).toEqual([["#close"]]);
+  });
+
+  it("the mouse wheel still scrolls the page and inner panels while picking", async () => {
+    await page.evaluate(() => document.body.insertAdjacentHTML("afterbegin",
+      '<div id="panel" style="position: absolute; top: 0; left: 600px; width: 300px; height: 100px; overflow: auto"><div style="height: 1000px">Long</div></div>'
+      + '<div style="height: 3000px"></div>'));
+    await page.evaluate(() => fullsnapStartPicker());
+    await page.mouse.move(700, 50);
+    await page.mouse.wheel(0, 300);
+    await page.waitForTimeout(200);
+    expect(await page.evaluate(() => document.querySelector("#panel").scrollTop)).toBeGreaterThan(0);
+    await page.mouse.move(100, 600);
+    await page.mouse.wheel(0, 400);
+    await page.waitForTimeout(200);
+    expect(await page.evaluate(() => scrollY)).toBeGreaterThan(0);
   });
 });

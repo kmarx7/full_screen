@@ -119,15 +119,53 @@ function fullsnapStartPicker() {
   highlight.style.cssText = "all: initial; position: fixed; pointer-events: none; z-index: 2147483646; border: 2px solid #e5484d; background: rgba(229,72,77,.12); display: none;";
   document.documentElement.append(highlight);
 
+  // A transparent layer over the page receives every pointer event while
+  // picking. Without it, events inside an iframe (chat widgets, ads) never reach
+  // this window and the click would go into the iframe's own page.
+  const layer = document.createElement("div");
+  layer.id = "fullsnap-picker-layer";
+  layer.style.cssText = "all: initial; position: fixed; inset: 0; z-index: 2147483645; cursor: crosshair; background: transparent;";
+  document.documentElement.append(layer);
+  layer.addEventListener("wheel", (event) => onWheel(event), { passive: false });
+
   const history = [];
   let closeTimer = 0;
   let finished = false;
   const fromBar = (event) => event.composedPath().includes(bar);
-  const pickable = (element) => element instanceof Element
-    && element !== document.documentElement && element !== document.body && element !== bar && element !== highlight;
+  const pickable = (element) => element instanceof HTMLElement
+    && element !== document.documentElement && element !== document.body
+    && element !== bar && element !== highlight && element !== layer;
+  // The page element under the pointer. An SVG icon resolves to its nearest
+  // HTML ancestor, because captures hide HTML elements only.
+  const targetAt = (event) => {
+    layer.style.display = "none";
+    let element = document.elementFromPoint(event.clientX, event.clientY);
+    layer.style.display = "block";
+    while (element && !(element instanceof HTMLElement)) element = element.parentElement;
+    return element;
+  };
 
+  // The layer is not inside the page's scroll containers, so pass the wheel on
+  // to the nearest one under the pointer that can still move that way.
+  const onWheel = (event) => {
+    event.preventDefault();
+    const canScroll = (element) => {
+      const style = getComputedStyle(element);
+      const vertical = /(auto|scroll|overlay)/.test(style.overflowY) && element.scrollHeight > element.clientHeight;
+      const horizontal = /(auto|scroll|overlay)/.test(style.overflowX) && element.scrollWidth > element.clientWidth;
+      if (event.deltaY > 0 && vertical && element.scrollTop + element.clientHeight < element.scrollHeight) return true;
+      if (event.deltaY < 0 && vertical && element.scrollTop > 0) return true;
+      return event.deltaX !== 0 && horizontal;
+    };
+    let element = targetAt(event);
+    while (element && element !== document.body && element !== document.documentElement && !canScroll(element)) {
+      element = element.parentElement;
+    }
+    const scroller = element && element !== document.body && element !== document.documentElement ? element : window;
+    scroller.scrollBy({ top: event.deltaY, left: event.deltaX, behavior: "instant" });
+  };
   const onMove = (event) => {
-    const target = event.target;
+    const target = targetAt(event);
     if (fromBar(event) || !pickable(target)) {
       highlight.style.display = "none";
       return;
@@ -143,7 +181,7 @@ function fullsnapStartPicker() {
   const onClick = (event) => {
     if (fromBar(event)) return;
     swallow(event);
-    const target = event.target;
+    const target = targetAt(event);
     if (!pickable(target)) return;
     const selector = fullsnapBuildSelector(target);
     fullsnapHideElement(target);
@@ -160,6 +198,7 @@ function fullsnapStartPicker() {
     window.removeEventListener("keydown", onKey, true);
     blocked.forEach((type) => window.removeEventListener(type, swallow, true));
     highlight.remove();
+    layer.remove();
     shadow.querySelector(".label").textContent = "아이콘을 다시 눌러 저장하세요";
     shadow.querySelectorAll("button").forEach((button) => { button.hidden = true; });
     closeTimer = setTimeout(() => {

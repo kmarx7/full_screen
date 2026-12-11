@@ -656,6 +656,9 @@ function applyUserHiddenElements(selectors) {
     } catch {
       continue;
     }
+    // Each selector matched exactly one element when it was picked. More than
+    // one now means a different page on the same site: leave them visible.
+    if (elements.length !== 1) continue;
     for (const element of elements) {
       if (!(element instanceof HTMLElement)) continue;
       if (!element.hasAttribute("data-fullsnap-user-hidden")) {
@@ -682,6 +685,11 @@ function restoreUserHiddenElements() {
     restored += 1;
   }
   return restored;
+}
+
+// Empty for sites with nothing remembered, so their messages stay as before.
+function userHiddenNote(count) {
+  return count > 0 ? ` 지정한 요소 ${count}개를 빼고 저장했습니다.` : "";
 }
 
 async function applySavedHiddenElements(tab) {
@@ -883,7 +891,7 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
   beginCaptureControls();
   showProgress("스크롤 영역 분석 중", 3);
   // Only sites with remembered elements get anything injected here.
-  await applySavedHiddenElements(tab).catch(() => 0);
+  const userHiddenCount = await applySavedHiddenElements(tab).catch(() => 0);
   const context = await resolveCaptureContext(tab.id);
   activeCaptureFrameId = context.frameId;
   const metrics = context.metrics;
@@ -1100,7 +1108,7 @@ async function capturePageCanvases(tab, onPartReady, preferredScale = 1, options
       canvases[lastIndex] = cropped;
     }
   }
-  return { canvases, metrics, outputWidth, outputHeight, scale, wasDownscaled, wasStopped, partCount, suppressedPositionedCount, suppressedScrollbarCount };
+  return { canvases, metrics, outputWidth, outputHeight, scale, wasDownscaled, wasStopped, partCount, suppressedPositionedCount, suppressedScrollbarCount, userHiddenCount };
 }
 
 async function capturePng() {
@@ -1133,7 +1141,7 @@ async function capturePng() {
     const resultMessage = wasStopped
       ? `요청한 위치까지 PNG ${savedPartCount}개로 저장했습니다.`
       : (savedPartCount > 1 ? `페이지가 길어 PNG ${savedPartCount}개로 나누어 저장했습니다.` : "전체 영역을 고화질 PNG로 저장했습니다.");
-    showMessage(resultMessage + fixedElementNote + scrollbarNote + resolutionNote, true);
+    showMessage(resultMessage + fixedElementNote + scrollbarNote + resolutionNote + userHiddenNote(capture.userHiddenCount), true);
   } catch (error) {
     if (tab?.id) await restoreCaptureFrames(tab.id);
     showMessage(error instanceof Error ? error.message : "캡처 중 오류가 발생했습니다.");
@@ -1308,7 +1316,7 @@ async function captureA4Pdf() {
     );
     const { fileCount, totalPages } = await writer.finish();
     showProgress("완료", 100);
-    showMessage(`${capture.wasStopped ? "요청한 위치까지" : "전체 영역을"} 고화질 A4 PDF ${fileCount}개·총 ${totalPages}페이지로 저장했습니다. 반복 UI와 스크롤바를 제거하고 내용 사이에서 페이지를 나눴습니다.`, true);
+    showMessage(`${capture.wasStopped ? "요청한 위치까지" : "전체 영역을"} 고화질 A4 PDF ${fileCount}개·총 ${totalPages}페이지로 저장했습니다. 반복 UI와 스크롤바를 제거하고 내용 사이에서 페이지를 나눴습니다.${userHiddenNote(capture.userHiddenCount)}`, true);
     openFolderButton.hidden = false;
   } catch (error) {
     if (tab?.id) await restoreCaptureFrames(tab.id);

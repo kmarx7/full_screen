@@ -66,3 +66,13 @@ describe("hide-elements popup controls", () => {
     expect(deps.showMessage).toHaveBeenCalledWith("이 페이지에서는 요소를 지울 수 없습니다.");
   });
 });
+
+describe("result message", () => {
+  const note = new Function(`${extractFunction("userHiddenNote")}\nreturn userHiddenNote;`)();
+  it("says how many remembered elements were left out", () => {
+    expect(note(2)).toBe(" 지정한 요소 2개를 빼고 저장했습니다.");
+  });
+  it("adds nothing when none were hidden", () => {
+    expect(note(0)).toBe("");
+  });
+});

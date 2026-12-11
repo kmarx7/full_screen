@@ -51,6 +51,14 @@ describe("hiding remembered elements in the page", () => {
     expect(await page.evaluate(() => applyUserHiddenElements(["#gone", "div[", "#cookie"]))).toBe(1);
   });
 
+  it("skips a saved selector that now matches several elements", async () => {
+    // Selectors were unique when picked; several matches mean the page differs
+    // (another path on the same site) and hiding them could drop real content.
+    await page.evaluate(() => document.body.insertAdjacentHTML("beforeend", "<p>More</p>"));
+    expect(await page.evaluate(() => applyUserHiddenElements(["body > p", "#chat"]))).toBe(1);
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector("p")).display)).toBe("block");
+  });
+
   it("keeps the original style when applied twice", async () => {
     await page.evaluate(() => { applyUserHiddenElements(["#cookie"]); applyUserHiddenElements(["#cookie"]); });
     await page.evaluate(() => restoreUserHiddenElements());
