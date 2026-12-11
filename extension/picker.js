@@ -120,6 +120,8 @@ function fullsnapStartPicker() {
   document.documentElement.append(highlight);
 
   const history = [];
+  let closeTimer = 0;
+  let finished = false;
   const fromBar = (event) => event.composedPath().includes(bar);
   const pickable = (element) => element instanceof Element
     && element !== document.documentElement && element !== document.body && element !== bar && element !== highlight;
@@ -151,6 +153,8 @@ function fullsnapStartPicker() {
   };
   const blocked = ["pointerdown", "pointerup", "mousedown", "mouseup", "dblclick", "auxclick", "contextmenu"];
   const finish = () => {
+    if (finished) return;
+    finished = true;
     window.removeEventListener("mousemove", onMove, true);
     window.removeEventListener("click", onClick, true);
     window.removeEventListener("keydown", onKey, true);
@@ -158,10 +162,19 @@ function fullsnapStartPicker() {
     highlight.remove();
     shadow.querySelector(".label").textContent = "아이콘을 다시 눌러 저장하세요";
     shadow.querySelectorAll("button").forEach((button) => { button.hidden = true; });
-    setTimeout(() => {
+    closeTimer = setTimeout(() => {
+      window.removeEventListener("fullsnap-stop-picker", onStop);
       bar.remove();
       window.__fullsnapPickerActive = false;
     }, 4_000);
+  };
+  // A capture starting from the popup stops the picker at once, bar included.
+  const onStop = () => {
+    window.removeEventListener("fullsnap-stop-picker", onStop);
+    finish();
+    clearTimeout(closeTimer);
+    bar.remove();
+    window.__fullsnapPickerActive = false;
   };
   const onKey = (event) => {
     if (event.key !== "Escape") return;
@@ -181,6 +194,7 @@ function fullsnapStartPicker() {
   window.addEventListener("mousemove", onMove, true);
   window.addEventListener("click", onClick, true);
   window.addEventListener("keydown", onKey, true);
+  window.addEventListener("fullsnap-stop-picker", onStop);
   blocked.forEach((type) => window.addEventListener(type, swallow, true));
 }
 

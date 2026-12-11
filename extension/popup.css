@@ -27,6 +27,9 @@ header span:not(.logo) { color:var(--muted); font-size:11px; }
 .a4-button { border:0; background:var(--green); color:white; }.a4-button:hover { background:var(--green-dark); }
 .secondary { border:1px solid #ccd5cf; background:white; color:var(--ink); }.secondary:hover { border-color:#9eada3; }
 .actions svg { width:18px; height:18px; }
+.hidden-summary { margin:9px 0 0; color:#6f7a73; font-size:11px; text-align:center; }
+.hidden-summary[hidden] { display:none; }
+.hidden-summary button { padding:0; border:0; background:none; color:var(--green-dark); font:inherit; font-weight:650; text-decoration:underline; cursor:pointer; }
 .progress { margin-top:16px; padding:13px; background:white; border:1px solid var(--line); border-radius:11px; }
 .progress-head { display:flex; justify-content:space-between; margin-bottom:9px; font-size:11px; }.progress-head strong { color:var(--green); }
 .track { height:5px; overflow:hidden; background:#e5ebe7; border-radius:5px; }.track span { display:block; width:0; height:100%; background:var(--green); border-radius:5px; transition:width .25s; }

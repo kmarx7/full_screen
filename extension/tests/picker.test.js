@@ -116,4 +116,24 @@ describe("element picker", () => {
     await page.evaluate(() => { fullsnapStartPicker(); fullsnapStartPicker(); });
     expect(await page.evaluate(() => document.querySelectorAll("#fullsnap-picker-bar").length)).toBe(1);
   });
+
+  it("a starting capture stops an open picker and removes its bar", async () => {
+    await page.evaluate(() => fullsnapStartPicker());
+    await page.evaluate(() => window.dispatchEvent(new Event("fullsnap-stop-picker")));
+    expect(await page.evaluate(() => document.querySelectorAll("#fullsnap-picker-bar, #fullsnap-picker-highlight").length)).toBe(0);
+    await page.click("#cookie-banner");
+    expect(await display("#cookie-banner")).toBe("block");
+    await page.evaluate(() => fullsnapStartPicker());
+    expect(await page.evaluate(() => document.querySelectorAll("#fullsnap-picker-bar").length)).toBe(1);
+    await page.waitForTimeout(4_200);
+    await page.evaluate(() => fullsnapStartPicker());
+    expect(await page.evaluate(() => document.querySelectorAll("#fullsnap-picker-bar").length)).toBe(1);
+  });
+
+  it("a capture right after Done removes the closing bar too", async () => {
+    await page.evaluate(() => fullsnapStartPicker());
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => window.dispatchEvent(new Event("fullsnap-stop-picker")));
+    expect(await page.evaluate(() => document.querySelectorAll("#fullsnap-picker-bar").length)).toBe(0);
+  });
 });
