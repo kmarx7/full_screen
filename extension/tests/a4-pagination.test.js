@@ -46,7 +46,7 @@ describe("A4 PDF pages", () => {
     browser = await chromium.launch({ channel: "chrome" });
     page = await browser.newPage();
   }, 60_000);
-  afterAll(async () => { await browser?.close(); });
+  afterAll(async () => { await browser?.close(); }, 30_000);
 
   // Feed the writer canvases and record where each PDF page starts and ends.
   const paginate = (partHeights, draw) => page.evaluate(async ({ sources, partHeights, draw }) => {

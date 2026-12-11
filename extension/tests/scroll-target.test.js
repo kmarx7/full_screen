@@ -8,7 +8,7 @@ beforeAll(async () => {
   browser = await chromium.launch({ channel: "chrome" });
   page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 }, 60_000);
-afterAll(async () => { await browser?.close(); });
+afterAll(async () => { await browser?.close(); }, 30_000);
 
 const injected = ["analyzeScrollableArea", "prepareScrollableArea", "restoreCaptureTarget"]
   .map(extractFunction).join("\n") + "\nasync " + extractFunction("scrollCaptureTarget");
